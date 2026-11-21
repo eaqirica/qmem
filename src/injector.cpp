@@ -673,23 +673,18 @@ bool ResolveDelayImportsLocalAslr(std::vector<uint8_t>& localImage, PIMAGE_NT_HE
 
 } // namespace
 
-bool Injector::PrepareImage(MemoryManager& mm, const std::string& dllPath, void* forcedBase,
-                            std::vector<uint8_t>& localImage, PIMAGE_NT_HEADERS64& localNt,
-                            void*& remoteBase, bool& allocatedRemote,
-                            int importMode) {
+bool Injector::PrepareImageBuffer(MemoryManager& mm, const uint8_t* fileData, size_t fileSize,
+                                  void* forcedBase,
+                                  std::vector<uint8_t>& localImage, PIMAGE_NT_HEADERS64& localNt,
+                                  void*& remoteBase, bool& allocatedRemote,
+                                  int importMode) {
     allocatedRemote = false;
     remoteBase = nullptr;
     localNt = nullptr;
 
-    std::ifstream file(dllPath, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) return false;
+    if (!fileData || fileSize < sizeof(IMAGE_DOS_HEADER)) return false;
 
-    std::streamsize fileSize = file.tellg();
-    if (fileSize <= 0) return false;
-    file.seekg(0, std::ios::beg);
-
-    std::vector<uint8_t> fileBuf(static_cast<size_t>(fileSize));
-    if (!file.read(reinterpret_cast<char*>(fileBuf.data()), fileSize)) return false;
+    std::vector<uint8_t> fileBuf(fileData, fileData + fileSize);
 
     PEHeader header;
     try {
@@ -762,6 +757,24 @@ bool Injector::PrepareImage(MemoryManager& mm, const std::string& dllPath, void*
 
     localNt->OptionalHeader.ImageBase = reinterpret_cast<ULONGLONG>(remoteBase);
     return true;
+}
+
+bool Injector::PrepareImage(MemoryManager& mm, const std::string& dllPath, void* forcedBase,
+                            std::vector<uint8_t>& localImage, PIMAGE_NT_HEADERS64& localNt,
+                            void*& remoteBase, bool& allocatedRemote,
+                            int importMode) {
+    std::ifstream file(dllPath, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) return false;
+
+    std::streamsize fileSize = file.tellg();
+    if (fileSize <= 0) return false;
+    file.seekg(0, std::ios::beg);
+
+    std::vector<uint8_t> fileBuf(static_cast<size_t>(fileSize));
+    if (!file.read(reinterpret_cast<char*>(fileBuf.data()), fileSize)) return false;
+
+    return PrepareImageBuffer(mm, fileBuf.data(), fileBuf.size(), forcedBase,
+                              localImage, localNt, remoteBase, allocatedRemote, importMode);
 }
 
 bool Injector::ActivateImage(MemoryManager& mm, void* remoteBase,
@@ -897,11 +910,203 @@ bool Injector::InjectManualMap(MemoryManager& mm, HANDLE /*hProcess*/, const std
     return true;
 }
 
+bool Injector::InjectReflective(MemoryManager& mm, HANDLE hProcess, const std::string& dllPath,
+                                const MapOptions& opts) {
+    MapOptions reflective = opts;
+    reflective.eraseHeaders = true; // reflective API always strips PE headers
+    return InjectManualMap(mm, hProcess, dllPath, reflective);
+}
+
+bool Injector::InjectReflectiveMemory(MemoryManager& mm, HANDLE /*hProcess*/,
+                                      const void* dllBytes, size_t dllSize,
+                                      const MapOptions& opts) {
+    if (!dllBytes || dllSize == 0) return false;
+
+    MapOptions reflective = opts;
+    reflective.eraseHeaders = true;
+
+    std::vector<uint8_t> localImage;
+    PIMAGE_NT_HEADERS64 localNt = nullptr;
+    void* remoteBase = nullptr;
+    bool allocated = false;
+
+    if (!PrepareImageBuffer(mm, static_cast<const uint8_t*>(dllBytes), dllSize, nullptr,
+                            localImage, localNt, remoteBase, allocated)) {
+        if (allocated && remoteBase) mm.Dealloc(remoteBase);
+        return false;
+    }
+
+    if (!ActivateImage(mm, remoteBase, localImage, localNt, reflective)) {
+        if (allocated && remoteBase) mm.Dealloc(remoteBase);
+        return false;
+    }
+
+    return true;
+}
+
+Result<void> Injector::SpoofStackEx(MemoryManager& mm, CONTEXT& ctx,
+                                    const wchar_t* moduleName, size_t frameCount) {
+    constexpr const char* kCtx = "Injector::SpoofStack";
+
+    if (!moduleName || !moduleName[0])
+        return Result<void>::Err(MakeError("moduleName is empty", kCtx));
+    if (frameCount == 0 || frameCount > 16)
+        return Result<void>::Err(MakeError("frameCount must be 1..16", kCtx));
+    if (!ctx.Rsp)
+        return Result<void>::Err(MakeError("CONTEXT.Rsp is null", kCtx));
+
+    void* modBase = mm.GetRemoteModule(moduleName);
+    if (!modBase)
+        return Result<void>::Err(MakeError("spoof module not found in target", kCtx));
+
+    IMAGE_DOS_HEADER dos{};
+    if (!mm.Read(modBase, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE)
+        return Result<void>::Err(MakeError("failed to read spoof module DOS header", kCtx));
+
+    IMAGE_NT_HEADERS64 nt{};
+    if (!mm.Read(static_cast<uint8_t*>(modBase) + dos.e_lfanew, &nt, sizeof(nt)) ||
+        nt.Signature != IMAGE_NT_SIGNATURE)
+        return Result<void>::Err(MakeError("failed to read spoof module NT headers", kCtx));
+
+    // Prefer .text; else first executable section
+    IMAGE_SECTION_HEADER sections[96]{};
+    WORD nsec = nt.FileHeader.NumberOfSections;
+    if (nsec == 0 || nsec > 96)
+        return Result<void>::Err(MakeError("invalid section count", kCtx));
+    if (!mm.Read(static_cast<uint8_t*>(modBase) + dos.e_lfanew +
+                     offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+                     nt.FileHeader.SizeOfOptionalHeader,
+                 sections, nsec * sizeof(IMAGE_SECTION_HEADER)))
+        return Result<void>::Err(MakeError("failed to read section headers", kCtx));
+
+    DWORD textRva = 0, textSize = 0;
+    for (WORD i = 0; i < nsec; ++i) {
+        char name[9]{};
+        std::memcpy(name, sections[i].Name, 8);
+        const bool isText = std::strncmp(name, ".text", 5) == 0;
+        const bool isExec = (sections[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+        if (isText || (textSize == 0 && isExec)) {
+            textRva = sections[i].VirtualAddress;
+            textSize = sections[i].Misc.VirtualSize
+                           ? sections[i].Misc.VirtualSize
+                           : sections[i].SizeOfRawData;
+            if (isText) break;
+        }
+    }
+    if (textSize == 0 || textSize > 16 * 1024 * 1024)
+        return Result<void>::Err(MakeError("spoof module .text not found", kCtx));
+
+    std::vector<uint8_t> text(textSize);
+    if (!mm.Read(static_cast<uint8_t*>(modBase) + textRva, text.data(), textSize))
+        return Result<void>::Err(MakeError("failed to read spoof module .text", kCtx));
+
+    std::vector<uint64_t> rets;
+    rets.reserve(frameCount);
+    for (size_t i = 0; i + 5 <= text.size() && rets.size() < frameCount; ++i) {
+        // near call rel32 — fallthrough looks like a legitimate return site
+        if (text[i] == 0xE8) {
+            const uint64_t fallthrough =
+                reinterpret_cast<uint64_t>(static_cast<uint8_t*>(modBase) + textRva + i + 5);
+            rets.push_back(fallthrough);
+            i += 4;
+        }
+    }
+    if (rets.size() < frameCount)
+        return Result<void>::Err(MakeError("not enough call sites for fake frames", kCtx));
+
+    const size_t stackBytes = frameCount * sizeof(uint64_t) + 0x20;
+    uint64_t newRsp = (ctx.Rsp - stackBytes) & ~static_cast<uint64_t>(0xF);
+
+    for (size_t i = 0; i < frameCount; ++i) {
+        void* slot = reinterpret_cast<void*>(newRsp + i * sizeof(uint64_t));
+        if (!mm.Write(slot, &rets[i], sizeof(uint64_t)))
+            return Result<void>::Err(MakeError("failed to write fake stack frame", kCtx));
+    }
+
+    ctx.Rsp = newRsp;
+    Logger::Instance().debug("SpoofStack planted " + std::to_string(frameCount) +
+                             " fake frame(s)");
+    return Result<void>::Ok();
+}
+
+bool Injector::SpoofStack(MemoryManager& mm, CONTEXT& ctx,
+                          const wchar_t* moduleName, size_t frameCount) {
+    auto r = SpoofStackEx(mm, ctx, moduleName, frameCount);
+    if (!r) {
+        Logger::Instance().warn(r.error().toString());
+        return false;
+    }
+    return true;
+}
+
+Result<ULONG_PTR> Injector::ExecuteShellcodeEx(MemoryManager& mm, const void* code, size_t size,
+                                               const ShellcodeOptions& opts) {
+    constexpr const char* kCtx = "Injector::ExecuteShellcode";
+
+    if (!code || size == 0)
+        return Result<ULONG_PTR>::Err(MakeError("empty shellcode", kCtx));
+
+    auto alloc = mm.AllocEx(size, Protection::ReadWrite);
+    if (!alloc)
+        return Result<ULONG_PTR>::Err(alloc.error());
+
+    void* remote = alloc.value();
+    auto wr = mm.WriteEx(remote, code, size);
+    if (!wr) {
+        mm.Dealloc(remote);
+        return Result<ULONG_PTR>::Err(wr.error());
+    }
+
+    auto pr = mm.ProtectEx(remote, size, Protection::ExecuteRead);
+    if (!pr) {
+        mm.Dealloc(remote);
+        return Result<ULONG_PTR>::Err(pr.error());
+    }
+
+    HANDLE hThread = mm.CreateThread(remote, reinterpret_cast<void*>(opts.argument));
+    if (!hThread) {
+        mm.Dealloc(remote);
+        return Result<ULONG_PTR>::Err(MakeError("CreateThread failed", kCtx));
+    }
+
+    ULONG_PTR exitStatus = 0;
+    if (opts.wait) {
+        LARGE_INTEGER timeout{};
+        // Negative 100ns units = relative; convert ms
+        timeout.QuadPart = -static_cast<LONGLONG>(opts.waitMs) * 10000LL;
+        if (!mm.Wait(hThread, opts.waitMs == INFINITE ? nullptr : &timeout)) {
+            mm.Close(hThread);
+            if (opts.cleanup) mm.Dealloc(remote);
+            return Result<ULONG_PTR>::Err(MakeError("wait timed out", kCtx));
+        }
+        NTSTATUS st = 0;
+        if (mm.ThreadExitStatus(hThread, &st))
+            exitStatus = static_cast<ULONG_PTR>(st);
+    }
+
+    mm.Close(hThread);
+    if (opts.cleanup) mm.Dealloc(remote);
+
+    return Result<ULONG_PTR>::Ok(exitStatus);
+}
+
+bool Injector::ExecuteShellcode(MemoryManager& mm, const void* code, size_t size,
+                                const ShellcodeOptions& opts, ULONG_PTR* outExitCode) {
+    auto r = ExecuteShellcodeEx(mm, code, size, opts);
+    if (!r) {
+        Logger::Instance().warn(r.error().toString());
+        return false;
+    }
+    if (outExitCode) *outExitCode = r.value();
+    return true;
+}
+
 bool Injector::InjectThreadHijack(MemoryManager& mm, HANDLE hProcess, void* remoteFn,
                                   ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3,
                                   HANDLE hTargetThread,
                                   RemoteStub* outStub,
-                                  DWORD stubWaitMs) {
+                                  DWORD stubWaitMs,
+                                  bool spoofStack) {
     if (!remoteFn) return false;
 
     const bool ownsThread = (hTargetThread == nullptr);
@@ -958,6 +1163,12 @@ bool Injector::InjectThreadHijack(MemoryManager& mm, HANDLE hProcess, void* remo
             mm.Dealloc(doneFlag);
             mm.Syscall("NtResumeThread", hThread, &prev);
             break;
+        }
+
+        if (spoofStack) {
+            if (!SpoofStack(mm, ctx, L"kernel32.dll", 2)) {
+                Logger::Instance().warn("SpoofStack failed; continuing without spoof");
+            }
         }
 
         ctx.ContextFlags = CONTEXT_CONTROL;

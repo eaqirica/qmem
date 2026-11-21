@@ -1,6 +1,7 @@
 #include <qmem/qmem.hpp>
 #include <stdexcept>
 #include <sstream>
+#include <fstream>
 #include <algorithm>
 #include <cstring>
 #include <cstdlib>
@@ -204,7 +205,11 @@ NTSTATUS MemoryManager::Syscall(const char* name,
                             a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
 }
 
-void* MemoryManager::Alloc(size_t size, Protection protection, void* preferred) {
+Result<void*> MemoryManager::AllocEx(size_t size, Protection protection, void* preferred) {
+    constexpr const char* kCtx = "MemoryManager::Alloc";
+    if (size == 0)
+        return Result<void*>::Err(MakeError("size must be non-zero", kCtx));
+
     void* base_address = preferred;
     size_t region_size = size;
     uint32_t prot = static_cast<uint32_t>(protection);
@@ -215,45 +220,96 @@ void* MemoryManager::Alloc(size_t size, Protection protection, void* preferred) 
                               reinterpret_cast<void*>(static_cast<uintptr_t>(prot)));
 
     if (status != 0) {
-        if (!preferred) return nullptr;
+        if (!preferred) {
+            return Result<void*>::Err(
+                MakeError(status, "NtAllocateVirtualMemory failed", kCtx));
+        }
         base_address = nullptr;
         region_size = size;
         status = Syscall("NtAllocateVirtualMemory",
                          m_process, &base_address, nullptr, &region_size,
                          reinterpret_cast<void*>(static_cast<uintptr_t>(MEM_COMMIT | MEM_RESERVE)),
                          reinterpret_cast<void*>(static_cast<uintptr_t>(prot)));
-        if (status != 0) return nullptr;
+        if (status != 0) {
+            return Result<void*>::Err(
+                MakeError(status, "NtAllocateVirtualMemory failed (fallback)", kCtx));
+        }
     }
-    return base_address;
+    return Result<void*>::Ok(base_address);
 }
 
-void MemoryManager::Dealloc(void* address, size_t /*size*/) {
+void* MemoryManager::Alloc(size_t size, Protection protection, void* preferred) {
+    auto r = AllocEx(size, protection, preferred);
+    return r ? r.value() : nullptr;
+}
+
+Result<void> MemoryManager::DeallocEx(void* address, size_t /*size*/) {
+    constexpr const char* kCtx = "MemoryManager::Dealloc";
+    if (!address)
+        return Result<void>::Err(MakeError("address is null", kCtx));
+
     void* base_address = address;
     size_t region_size = 0;
-    Syscall("NtFreeVirtualMemory",
-            m_process, &base_address, &region_size,
-            reinterpret_cast<void*>(static_cast<uintptr_t>(MEM_RELEASE)));
+    NTSTATUS status = Syscall("NtFreeVirtualMemory",
+                              m_process, &base_address, &region_size,
+                              reinterpret_cast<void*>(static_cast<uintptr_t>(MEM_RELEASE)));
+    if (status != 0)
+        return Result<void>::Err(MakeError(status, "NtFreeVirtualMemory failed", kCtx));
+    return Result<void>::Ok();
 }
 
-bool MemoryManager::Read(void* source, void* destination, size_t size) {
+void MemoryManager::Dealloc(void* address, size_t size) {
+    (void)DeallocEx(address, size);
+}
+
+Result<void> MemoryManager::ReadEx(void* source, void* destination, size_t size) {
+    constexpr const char* kCtx = "MemoryManager::Read";
+    if (!source || !destination || size == 0)
+        return Result<void>::Err(MakeError("invalid arguments", kCtx));
+
     size_t bytes_read = 0;
     NTSTATUS status = Syscall("NtReadVirtualMemory",
                               m_process, source, destination,
                               reinterpret_cast<void*>(static_cast<uintptr_t>(size)),
                               &bytes_read);
-    return status == 0 && bytes_read == size;
+    if (status != 0)
+        return Result<void>::Err(MakeError(status, "NtReadVirtualMemory failed", kCtx));
+    if (bytes_read != size)
+        return Result<void>::Err(MakeError("short read", kCtx));
+    return Result<void>::Ok();
 }
 
-bool MemoryManager::Write(void* destination, const void* source, size_t size) {
+bool MemoryManager::Read(void* source, void* destination, size_t size) {
+    return static_cast<bool>(ReadEx(source, destination, size));
+}
+
+Result<void> MemoryManager::WriteEx(void* destination, const void* source, size_t size) {
+    constexpr const char* kCtx = "MemoryManager::Write";
+    if (!destination || !source || size == 0)
+        return Result<void>::Err(MakeError("invalid arguments", kCtx));
+
     size_t bytes_written = 0;
     NTSTATUS status = Syscall("NtWriteVirtualMemory",
                               m_process, destination, const_cast<void*>(source),
                               reinterpret_cast<void*>(static_cast<uintptr_t>(size)),
                               &bytes_written);
-    return status == 0 && bytes_written == size;
+    if (status != 0)
+        return Result<void>::Err(MakeError(status, "NtWriteVirtualMemory failed", kCtx));
+    if (bytes_written != size)
+        return Result<void>::Err(MakeError("short write", kCtx));
+    return Result<void>::Ok();
 }
 
-bool MemoryManager::ProtectRaw(void* address, size_t size, uint32_t protection, uint32_t* out_old_protection) {
+bool MemoryManager::Write(void* destination, const void* source, size_t size) {
+    return static_cast<bool>(WriteEx(destination, source, size));
+}
+
+Result<void> MemoryManager::ProtectRawEx(void* address, size_t size, uint32_t protection,
+                                         uint32_t* out_old_protection) {
+    constexpr const char* kCtx = "MemoryManager::Protect";
+    if (!address || size == 0)
+        return Result<void>::Err(MakeError("invalid arguments", kCtx));
+
     uint32_t old_protect = 0;
     void* base_address = address;
     size_t region_size = size;
@@ -261,14 +317,26 @@ bool MemoryManager::ProtectRaw(void* address, size_t size, uint32_t protection, 
                               m_process, &base_address, &region_size,
                               reinterpret_cast<void*>(static_cast<uintptr_t>(protection)),
                               &old_protect);
-    if (status == 0 && out_old_protection) {
+    if (status != 0)
+        return Result<void>::Err(MakeError(status, "NtProtectVirtualMemory failed", kCtx));
+    if (out_old_protection)
         *out_old_protection = old_protect;
-    }
-    return status == 0;
+    return Result<void>::Ok();
 }
 
-bool MemoryManager::Protect(void* address, size_t size, Protection protection, uint32_t* out_old_protection) {
-    return ProtectRaw(address, size, static_cast<uint32_t>(protection), out_old_protection);
+bool MemoryManager::ProtectRaw(void* address, size_t size, uint32_t protection,
+                               uint32_t* out_old_protection) {
+    return static_cast<bool>(ProtectRawEx(address, size, protection, out_old_protection));
+}
+
+Result<void> MemoryManager::ProtectEx(void* address, size_t size, Protection protection,
+                                      uint32_t* out_old_protection) {
+    return ProtectRawEx(address, size, static_cast<uint32_t>(protection), out_old_protection);
+}
+
+bool MemoryManager::Protect(void* address, size_t size, Protection protection,
+                            uint32_t* out_old_protection) {
+    return static_cast<bool>(ProtectEx(address, size, protection, out_old_protection));
 }
 
 bool MemoryManager::ReplaceCode(void* target, const void* code, size_t size) {
@@ -770,6 +838,275 @@ void* MemoryManager::GetRemoteModule(const wchar_t* moduleName) {
     }
 
     return nullptr;
+}
+
+Result<void> MemoryManager::UnlinkRemoteListEntry(void* linksAddr, const char* context) {
+    if (!linksAddr)
+        return Result<void>::Err(MakeError("null LIST_ENTRY address", context));
+
+    LIST_ENTRY links{};
+    if (!Read(linksAddr, &links, sizeof(links)))
+        return Result<void>::Err(MakeError("failed to read LIST_ENTRY", context));
+
+    if (!links.Flink || !links.Blink)
+        return Result<void>::Err(MakeError("LIST_ENTRY has null Flink/Blink", context));
+
+    // Already unlinked (points to self)
+    if (links.Flink == linksAddr && links.Blink == linksAddr)
+        return Result<void>::Ok();
+
+    // blink->Flink = flink
+    if (!Write(links.Blink, &links.Flink, sizeof(links.Flink)))
+        return Result<void>::Err(MakeError("failed to patch Blink->Flink", context));
+
+    // flink->Blink = blink  (Blink is the second pointer in LIST_ENTRY)
+    if (!Write(reinterpret_cast<uint8_t*>(links.Flink) + sizeof(PVOID),
+               &links.Blink, sizeof(links.Blink)))
+        return Result<void>::Err(MakeError("failed to patch Flink->Blink", context));
+
+    // Orphan: self-referential links so a second hide is a no-op
+    LIST_ENTRY orphan{};
+    orphan.Flink = static_cast<LIST_ENTRY*>(linksAddr);
+    orphan.Blink = static_cast<LIST_ENTRY*>(linksAddr);
+    if (!Write(linksAddr, &orphan, sizeof(orphan)))
+        return Result<void>::Err(MakeError("failed to orphan LIST_ENTRY", context));
+
+    return Result<void>::Ok();
+}
+
+Result<void> MemoryManager::HideModuleEx(const wchar_t* moduleName) {
+    constexpr const char* kCtx = "MemoryManager::HideModule";
+
+    if (!moduleName || !moduleName[0])
+        return Result<void>::Err(MakeError("moduleName is empty", kCtx));
+
+    const std::wstring want = ToLower(moduleName);
+    if (want == L"ntdll.dll")
+        return Result<void>::Err(MakeError("refusing to hide ntdll.dll", kCtx));
+
+    ProcessBasicInfo pbi{};
+    NTSTATUS status = Syscall(
+        "NtQueryInformationProcess",
+        m_process,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(kProcessBasicInformation)),
+        &pbi,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(sizeof(pbi))),
+        nullptr);
+    if (status != 0 || !pbi.PebBaseAddress) {
+        return Result<void>::Err(
+            MakeError(status != 0 ? status : static_cast<NTSTATUS>(0),
+                      "NtQueryInformationProcess / PEB failed", kCtx));
+    }
+
+    // PEB.ImageBaseAddress +0x10 — refuse hiding the main executable
+    void* imageBase = nullptr;
+    if (!Read(reinterpret_cast<uint8_t*>(pbi.PebBaseAddress) + 0x10, &imageBase, sizeof(imageBase)))
+        return Result<void>::Err(MakeError("failed to read PEB.ImageBaseAddress", kCtx));
+
+    void* ldr = nullptr;
+    if (!Read(reinterpret_cast<uint8_t*>(pbi.PebBaseAddress) + 0x18, &ldr, sizeof(ldr)) || !ldr)
+        return Result<void>::Err(MakeError("failed to read PEB.Ldr", kCtx));
+
+    LIST_ENTRY head{};
+    void* listHead = reinterpret_cast<uint8_t*>(ldr) + 0x10;
+    if (!Read(listHead, &head, sizeof(head)))
+        return Result<void>::Err(MakeError("failed to read InLoadOrderModuleList", kCtx));
+
+    void* entry = nullptr; // LDR_DATA_TABLE_ENTRY* (== &InLoadOrderLinks)
+    void* current = head.Flink;
+    for (int guard = 0; current && current != listHead && guard < 512; ++guard) {
+        void* dllBase = nullptr;
+        if (!Read(reinterpret_cast<uint8_t*>(current) + 0x30, &dllBase, sizeof(dllBase)))
+            return Result<void>::Err(MakeError("failed to read DllBase", kCtx));
+
+        UNICODE_STRING baseName{};
+        if (!Read(reinterpret_cast<uint8_t*>(current) + 0x58, &baseName, sizeof(baseName)))
+            return Result<void>::Err(MakeError("failed to read BaseDllName", kCtx));
+
+        std::wstring name;
+        if (baseName.Buffer && baseName.Length) {
+            if (baseName.Length > kMaxRemoteStringBytes)
+                return Result<void>::Err(MakeError("BaseDllName too large", kCtx));
+            if (!ReadRemoteStringW(baseName.Buffer, baseName.Length, name))
+                return Result<void>::Err(MakeError("failed to read BaseDllName string", kCtx));
+        }
+
+        if (ToLower(name) == want) {
+            if (dllBase && imageBase && dllBase == imageBase)
+                return Result<void>::Err(MakeError("refusing to hide process image", kCtx));
+            entry = current;
+            break;
+        }
+
+        LIST_ENTRY links{};
+        if (!Read(current, &links, sizeof(links)))
+            return Result<void>::Err(MakeError("failed to walk InLoadOrder list", kCtx));
+        current = links.Flink;
+    }
+
+    if (!entry)
+        return Result<void>::Err(MakeError("module not found in PEB LDR lists", kCtx));
+
+    // LDR_DATA_TABLE_ENTRY list offsets (x64)
+    constexpr size_t kInLoadOrderLinks           = 0x00;
+    constexpr size_t kInMemoryOrderLinks         = 0x10;
+    constexpr size_t kInInitializationOrderLinks = 0x20;
+
+    auto unlink = [&](size_t off) -> Result<void> {
+        return UnlinkRemoteListEntry(reinterpret_cast<uint8_t*>(entry) + off, kCtx);
+    };
+
+    if (auto r = unlink(kInLoadOrderLinks); !r) return r;
+    if (auto r = unlink(kInMemoryOrderLinks); !r) return r;
+    if (auto r = unlink(kInInitializationOrderLinks); !r) return r;
+
+    char narrow[260]{};
+    WideCharToMultiByte(CP_UTF8, 0, want.c_str(), -1, narrow, sizeof(narrow) - 1, nullptr, nullptr);
+    Logger::Instance().info(std::string("HideModule unlinked ") + narrow);
+    return Result<void>::Ok();
+}
+
+bool MemoryManager::HideModule(const wchar_t* moduleName) {
+    auto r = HideModuleEx(moduleName);
+    if (!r) {
+        Logger::Instance().warn(r.error().toString());
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+bool FindTextSectionInFile(const std::vector<uint8_t>& file, DWORD& outRva, DWORD& outRaw,
+                           DWORD& outSize) {
+    if (file.size() < sizeof(IMAGE_DOS_HEADER)) return false;
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(file.data());
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || !ValidPeOffset(dos->e_lfanew)) return false;
+    if (static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > file.size()) return false;
+
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(file.data() + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return false;
+    }
+
+    const size_t secOff = static_cast<size_t>(dos->e_lfanew) +
+                          offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+                          nt->FileHeader.SizeOfOptionalHeader;
+    if (secOff + static_cast<size_t>(nt->FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER) >
+        file.size()) {
+        return false;
+    }
+
+    auto* sec = reinterpret_cast<const IMAGE_SECTION_HEADER*>(file.data() + secOff);
+    const IMAGE_SECTION_HEADER* chosen = nullptr;
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        char name[9]{};
+        std::memcpy(name, sec[i].Name, 8);
+        if (std::strncmp(name, ".text", 5) == 0) {
+            chosen = &sec[i];
+            break;
+        }
+        if (!chosen && (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) {
+            chosen = &sec[i];
+        }
+    }
+    if (!chosen) return false;
+
+    outRva = chosen->VirtualAddress;
+    outRaw = chosen->PointerToRawData;
+    const DWORD virt = chosen->Misc.VirtualSize ? chosen->Misc.VirtualSize : chosen->SizeOfRawData;
+    const DWORD rawSz = chosen->SizeOfRawData;
+    outSize = (std::min)(virt, rawSz);
+    if (outSize == 0) return false;
+    if (static_cast<size_t>(outRaw) + outSize > file.size()) return false;
+    return true;
+}
+
+} // namespace
+
+Result<void> MemoryManager::UnhookNtdllEx() {
+    constexpr const char* kCtx = "MemoryManager::UnhookNtdll";
+
+    wchar_t sysDir[MAX_PATH]{};
+    UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+        return Result<void>::Err(MakeError("GetSystemDirectoryW failed", kCtx));
+
+    std::wstring path = sysDir;
+    if (!path.empty() && path.back() != L'\\') path += L'\\';
+    path += L"ntdll.dll";
+
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file.is_open())
+        return Result<void>::Err(MakeError("failed to open System32\\ntdll.dll", kCtx));
+
+    const std::streamsize fileSize = file.tellg();
+    if (fileSize <= 0)
+        return Result<void>::Err(MakeError("ntdll.dll is empty", kCtx));
+    file.seekg(0, std::ios::beg);
+
+    std::vector<uint8_t> disk(static_cast<size_t>(fileSize));
+    if (!file.read(reinterpret_cast<char*>(disk.data()), fileSize))
+        return Result<void>::Err(MakeError("failed to read ntdll.dll", kCtx));
+
+    DWORD textRva = 0, textRaw = 0, textSize = 0;
+    if (!FindTextSectionInFile(disk, textRva, textRaw, textSize))
+        return Result<void>::Err(MakeError("failed to locate ntdll .text on disk", kCtx));
+
+    void* remoteNtdll = GetRemoteModule(L"ntdll.dll");
+    if (!remoteNtdll)
+        return Result<void>::Err(MakeError("ntdll.dll not found in target PEB", kCtx));
+
+    void* remoteText = static_cast<uint8_t*>(remoteNtdll) + textRva;
+    std::vector<uint8_t> mem(textSize);
+    if (!Read(remoteText, mem.data(), textSize))
+        return Result<void>::Err(MakeError("failed to read in-memory ntdll .text", kCtx));
+
+    const uint8_t* clean = disk.data() + textRaw;
+    if (std::memcmp(mem.data(), clean, textSize) == 0) {
+        Logger::Instance().debug("UnhookNtdll: .text already clean");
+        return Result<void>::Ok();
+    }
+
+    size_t patched = 0;
+    for (size_t i = 0; i < textSize; ++i) {
+        if (mem[i] != clean[i]) ++patched;
+    }
+
+    uint32_t oldProt = 0;
+    auto pr = ProtectRawEx(remoteText, textSize, PAGE_EXECUTE_READWRITE, &oldProt);
+    if (!pr)
+        return Result<void>::Err(MakeError(pr.error().status,
+                                           "failed to make ntdll .text writable", kCtx));
+
+    auto wr = WriteEx(remoteText, clean, textSize);
+    ProtectRawEx(remoteText, textSize, oldProt, nullptr);
+    if (!wr)
+        return Result<void>::Err(MakeError(wr.error().status,
+                                           "failed to write clean ntdll .text", kCtx));
+
+    // Refresh local syscall state when operating on this process
+    if (GetProcessId(m_process) == GetCurrentProcessId()) {
+        m_ssn_cache.clear();
+        m_ntdll_base = remoteNtdll;
+        m_syscall_gadget = FindGadget();
+        if (!m_syscall_gadget)
+            return Result<void>::Err(MakeError("syscall gadget missing after unhook", kCtx));
+    }
+
+    Logger::Instance().info("UnhookNtdll restored " + std::to_string(patched) +
+                            " hooked byte(s) in .text");
+    return Result<void>::Ok();
+}
+
+bool MemoryManager::UnhookNtdll() {
+    auto r = UnhookNtdllEx();
+    if (!r) {
+        Logger::Instance().warn(r.error().toString());
+        return false;
+    }
+    return true;
 }
 
 bool MemoryManager::ReadRemoteNtHeaders(void* moduleBase, IMAGE_NT_HEADERS64& nt) {

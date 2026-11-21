@@ -35,12 +35,36 @@ struct SpawnedProcess {
     void*  entryPoint = nullptr;
 };
 
+/** Options for Injector::ExecuteShellcode. */
+struct ShellcodeOptions {
+    bool     wait     = true;   ///< Wait for the remote thread to finish
+    DWORD    waitMs   = 5000;   ///< Max wait (NtWaitForSingleObject timeout ms approx)
+    bool     cleanup  = true;   ///< Dealloc shellcode region after wait
+    ULONG_PTR argument = 0;     ///< Passed as RCX / thread parameter
+};
+
 class Injector {
 public:
     static bool InjectLoadLibrary(MemoryManager& mm, HANDLE hProcess, const std::string& dllPath);
 
     static bool InjectManualMap(MemoryManager& mm, HANDLE hProcess, const std::string& dllPath,
                                 const MapOptions& opts = {});
+
+    /**
+     * @brief Reflective DLL injection: map from disk without registering in PEB LDR lists.
+     *
+     * @details Manual-maps the image (relocs + imports + TLS + DllMain). Defaults
+     *          eraseHeaders to true. The payload never appears in PEB module lists.
+     */
+    static bool InjectReflective(MemoryManager& mm, HANDLE hProcess, const std::string& dllPath,
+                                 const MapOptions& opts = {});
+
+    /**
+     * @brief Reflective injection from an in-memory PE buffer (no disk path required).
+     */
+    static bool InjectReflectiveMemory(MemoryManager& mm, HANDLE hProcess,
+                                       const void* dllBytes, size_t dllSize,
+                                       const MapOptions& opts = {});
 
     // Create hostExe suspended, unmap original image, map payload via SEC_IMAGE, resume Ldr.
     static bool ProcessHollow(const std::wstring& hostExe, const std::string& payloadExe,
@@ -54,11 +78,13 @@ public:
     // Suspend a remote thread, call remoteFn(a1,a2,a3), restore RIP.
     // If outStub != nullptr, fills RemoteStub (caller must WaitAndFreeStub).
     // If outStub == nullptr, waits up to stubWaitMs then frees automatically.
+    // If spoofStack, plant fake kernel32 return frames on the thread stack before resume.
     static bool InjectThreadHijack(MemoryManager& mm, HANDLE hProcess, void* remoteFn,
                                    ULONG_PTR a1 = 0, ULONG_PTR a2 = 0, ULONG_PTR a3 = 0,
                                    HANDLE hTargetThread = nullptr,
                                    RemoteStub* outStub = nullptr,
-                                   DWORD stubWaitMs = 5000);
+                                   DWORD stubWaitMs = 5000,
+                                   bool spoofStack = false);
 
     // Queue APC invoking remoteFn(a1,a2,a3). Same stub lifetime rules as hijack.
     static bool InjectAPC(MemoryManager& mm, HANDLE hProcess, void* remoteFn,
@@ -70,6 +96,46 @@ public:
     static bool InjectModuleStomp(MemoryManager& mm, HANDLE hProcess,
                                   const std::string& targetModuleName, const std::string& dllPath,
                                   const MapOptions& opts = {});
+
+    /**
+     * @brief Plant fake return addresses on a suspended thread stack (call-stack spoofing).
+     *
+     * @details Scans @p moduleName .text for near-call sites and writes their fallthrough
+     *          addresses onto the stack below @p ctx.Rsp, then lowers Rsp. Caller must
+     *          apply the CONTEXT with NtSetContextThread.
+     *
+     * @param ctx         Thread context (Rsp updated in-place).
+     * @param moduleName  Legitimate module to impersonate (default kernel32.dll).
+     * @param frameCount  Number of fake frames to plant (1–16).
+     */
+    static bool SpoofStack(MemoryManager& mm, CONTEXT& ctx,
+                           const wchar_t* moduleName = L"kernel32.dll",
+                           size_t frameCount = 2);
+
+    /**
+     * @brief Structured-error variant of SpoofStack.
+     */
+    static Result<void> SpoofStackEx(MemoryManager& mm, CONTEXT& ctx,
+                                     const wchar_t* moduleName = L"kernel32.dll",
+                                     size_t frameCount = 2);
+
+    /**
+     * @brief Full shellcode lifecycle: Alloc → Write → Protect → CreateThread → Wait → Cleanup.
+     *
+     * @param code         Local shellcode bytes.
+     * @param size         Byte length.
+     * @param opts         Wait / cleanup / argument options.
+     * @param outExitCode  Optional NTSTATUS/exit status from the remote thread.
+     */
+    static bool ExecuteShellcode(MemoryManager& mm, const void* code, size_t size,
+                                 const ShellcodeOptions& opts = {},
+                                 ULONG_PTR* outExitCode = nullptr);
+
+    /**
+     * @brief Structured-error variant of ExecuteShellcode; returns thread exit status on success.
+     */
+    static Result<ULONG_PTR> ExecuteShellcodeEx(MemoryManager& mm, const void* code, size_t size,
+                                                const ShellcodeOptions& opts = {});
 
     // Poll doneFlag; on success free code + flag. Returns false on timeout (stub left allocated).
     static bool WaitAndFreeStub(MemoryManager& mm, RemoteStub& stub, DWORD timeoutMs = 5000);
@@ -105,6 +171,12 @@ private:
                              std::vector<uint8_t>& localImage, PIMAGE_NT_HEADERS64& localNt,
                              void*& remoteBase, bool& allocatedRemote,
                              int importMode = 0);
+
+    static bool PrepareImageBuffer(MemoryManager& mm, const uint8_t* fileBuf, size_t fileSize,
+                                   void* forcedBase,
+                                   std::vector<uint8_t>& localImage, PIMAGE_NT_HEADERS64& localNt,
+                                   void*& remoteBase, bool& allocatedRemote,
+                                   int importMode = 0);
 
     static bool ActivateImage(MemoryManager& mm, void* remoteBase,
                               std::vector<uint8_t>& localImage, PIMAGE_NT_HEADERS64 localNt,

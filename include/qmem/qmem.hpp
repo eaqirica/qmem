@@ -6,6 +6,8 @@
 #include <vector>
 #include <string>
 #include <unordered_map>
+#include "result.hpp"
+#include "logger.hpp"
 
 namespace qmem {
 
@@ -37,6 +39,44 @@ public:
     bool Write(void* destination, const void* source, size_t size);
     bool Protect(void* address, size_t size, Protection protection, uint32_t* out_old_protection = nullptr);
 
+    /**
+     * @brief Allocate virtual memory in the target process (structured errors).
+     * @param size          Region size in bytes.
+     * @param protection    Page protection (qmem::Protection).
+     * @param preferred     Preferred base; on failure falls back to any address.
+     * @return Result holding the base pointer, or Error with NTSTATUS.
+     */
+    Result<void*> AllocEx(size_t size, Protection protection = Protection::ReadWrite,
+                          void* preferred = nullptr);
+
+    /**
+     * @brief Free a region previously allocated with Alloc / AllocEx.
+     * @param address Base address to release.
+     * @param size    Unused (MEM_RELEASE); kept for API symmetry.
+     * @return Result<void> with NTSTATUS on failure.
+     */
+    Result<void> DeallocEx(void* address, size_t size = 0);
+
+    /**
+     * @brief Read @p size bytes from @p source into @p destination.
+     * @return Result<void>; Error if NTSTATUS failed or short read.
+     */
+    Result<void> ReadEx(void* source, void* destination, size_t size);
+
+    /**
+     * @brief Write @p size bytes from @p source into @p destination.
+     * @return Result<void>; Error if NTSTATUS failed or short write.
+     */
+    Result<void> WriteEx(void* destination, const void* source, size_t size);
+
+    /**
+     * @brief Change page protection on [@p address, @p address+@p size).
+     * @param out_old_protection Optional; receives previous protection on success.
+     * @return Result<void> with NTSTATUS on failure.
+     */
+    Result<void> ProtectEx(void* address, size_t size, Protection protection,
+                           uint32_t* out_old_protection = nullptr);
+
     bool ReplaceCode(void* target, const void* code, size_t size);
 
     // Inline hook: absolute JMP to replacement.
@@ -63,6 +103,39 @@ public:
 
     void* LoadRemoteModule(const wchar_t* moduleName);
 
+    /**
+     * @brief Unlink a loaded module from the three PEB LDR lists (stealth hide).
+     *
+     * @details Removes the matching LDR_DATA_TABLE_ENTRY from InLoadOrder,
+     *          InMemoryOrder, and InInitializationOrder. The image remains mapped;
+     *          GetModuleHandle may still succeed. Refuses ntdll.dll and the main image.
+     *
+     * @param moduleName Base DLL name (e.g. L"winhttp.dll"), case-insensitive.
+     * @return true on success.
+     */
+    bool HideModule(const wchar_t* moduleName);
+
+    /**
+     * @brief Structured-error variant of HideModule.
+     * @return Result<void> with NTSTATUS / context on failure.
+     */
+    Result<void> HideModuleEx(const wchar_t* moduleName);
+
+    /**
+     * @brief Restore ntdll.dll .text in the target process from the on-disk image.
+     *
+     * @details Maps System32\\ntdll.dll, compares the in-memory .text section to the
+     *          clean file, and overwrites hooked bytes via syscalls (Protect/Write).
+     *          Refreshes the local SSN cache and syscall gadget when targeting self.
+     * @return true on success (including when already clean).
+     */
+    bool UnhookNtdll();
+
+    /**
+     * @brief Structured-error variant of UnhookNtdll.
+     */
+    Result<void> UnhookNtdllEx();
+
     uintptr_t FindPattern(uintptr_t start, size_t size, const std::string& pattern);
     // Scan SizeOfImage of a loaded remote module (e.g. L"game.dll")
     uintptr_t FindPatternInModule(const wchar_t* moduleName, const std::string& pattern);
@@ -82,6 +155,8 @@ private:
     void* FindGadget();
 
     bool ProtectRaw(void* address, size_t size, uint32_t protection, uint32_t* out_old_protection = nullptr);
+    Result<void> ProtectRawEx(void* address, size_t size, uint32_t protection,
+                              uint32_t* out_old_protection = nullptr);
     bool ReadRemoteNtHeaders(void* moduleBase, IMAGE_NT_HEADERS64& nt);
     void* ResolveForwardedExport(const char* forward, int depth);
 
@@ -95,6 +170,9 @@ private:
     Pattern ParsePattern(const std::string& pattern);
 
     bool ReadRemoteStringW(void* remoteBuf, size_t byteLen, std::wstring& out);
+
+    /** @brief Unlink one LIST_ENTRY at @p linksAddr from its doubly-linked list. */
+    Result<void> UnlinkRemoteListEntry(void* linksAddr, const char* context);
 };
 
 } // namespace qmem

@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.15)
+project(qmem VERSION 1.0 LANGUAGES CXX ASM_MASM)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+include_directories(include)
+
+set(LIB_SOURCES
+    src/qmem.cpp
+    src/injector.cpp
+    src/syscall_stub.asm
+)
+
+add_library(qmem STATIC ${LIB_SOURCES})
+
+enable_testing()
+
+add_executable(test_pattern tests/test_pattern.cpp)
+target_link_libraries(test_pattern qmem)
+
+add_executable(test_external tests/test_external.cpp)
+target_link_libraries(test_external qmem)
+
+add_executable(test_injection tests/test_injection.cpp)
+target_link_libraries(test_injection qmem)
+
+add_test(NAME pattern_test COMMAND test_pattern)
+add_test(NAME external_test COMMAND test_external)
+add_test(NAME injection_test COMMAND test_injection)

@@ -1,0 +1,753 @@
+#include <qmem/qmem.hpp>
+#include <stdexcept>
+#include <sstream>
+#include <algorithm>
+#include <cstring>
+#include <cstdlib>
+#include <cwctype>
+
+namespace qmem {
+
+extern "C" NTSTATUS indirect_syscall(
+    uint32_t ssn, void* gadget,
+    void* a1, void* a2, void* a3, void* a4,
+    void* a5, void* a6, void* a7, void* a8,
+    void* a9, void* a10, void* a11);
+
+namespace {
+
+constexpr size_t kStubStride = 0x20;
+constexpr size_t kMaxRemoteStringBytes = 64 * 1024;       // 64 KiB
+constexpr size_t kMaxExportEntries = 1'000'000;           // ~4–8 MiB of tables
+constexpr size_t kMaxPatternScanBytes = 64 * 1024 * 1024; // 64 MiB
+constexpr int kMaxExportForwardDepth = 8;
+constexpr THREADINFOCLASS kThreadBasicInformation = static_cast<THREADINFOCLASS>(0);
+constexpr PROCESSINFOCLASS kProcessBasicInformation = static_cast<PROCESSINFOCLASS>(0);
+
+bool ValidPeOffset(LONG lfanew) {
+    return lfanew >= static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) &&
+           static_cast<ULONG>(lfanew) < 0x10000000u;
+}
+
+bool LocalImageNt(void* base, IMAGE_NT_HEADERS64*& nt, size_t& imageSize) {
+    auto* dos = reinterpret_cast<PIMAGE_DOS_HEADER>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || !ValidPeOffset(dos->e_lfanew)) return false;
+
+    nt = reinterpret_cast<PIMAGE_NT_HEADERS64>(static_cast<uint8_t*>(base) + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+
+    imageSize = nt->OptionalHeader.SizeOfImage;
+    return true;
+}
+
+bool IsCleanSyscallStub(const unsigned char* p) {
+    return p[0] == 0x4C && p[1] == 0x8B && p[2] == 0xD1 && p[3] == 0xB8;
+}
+
+uint32_t ReadSsnFromStub(const unsigned char* p) {
+    return *reinterpret_cast<const uint32_t*>(p + 4);
+}
+
+void EnsureDllExt(std::wstring& mod) {
+    if (mod.size() < 4 || mod.compare(mod.size() - 4, 4, L".dll") != 0) {
+        mod += L".dll";
+    }
+}
+
+#pragma pack(push, 1)
+struct RemoteCallStub {
+    // mov rcx, imm64
+    uint8_t  b0[2]{ 0x48, 0xB9 }; uint64_t rcx = 0;
+    // mov rdx, imm64
+    uint8_t  b1[2]{ 0x48, 0xBA }; uint64_t rdx = 0;
+    // mov r8, imm64
+    uint8_t  b2[2]{ 0x49, 0xB8 }; uint64_t r8 = 0;
+    // mov r9, imm64
+    uint8_t  b3[2]{ 0x49, 0xB9 }; uint64_t r9 = 0;
+    // mov r10, fn
+    uint8_t  b4[2]{ 0x49, 0xBA }; uint64_t fn = 0;
+    // mov r11, result*
+    uint8_t  b5[2]{ 0x49, 0xBB }; uint64_t result = 0;
+    // sub rsp, 0x28
+    uint8_t  b6[4]{ 0x48, 0x83, 0xEC, 0x28 };
+    // call r10
+    uint8_t  b7[3]{ 0x41, 0xFF, 0xD2 };
+    // mov [r11], rax
+    uint8_t  b8[3]{ 0x49, 0x89, 0x03 };
+    // add rsp, 0x28
+    uint8_t  b9[4]{ 0x48, 0x83, 0xC4, 0x28 };
+    // ret
+    uint8_t  ret{ 0xC3 };
+};
+
+// jmp qword ptr [rip+0]; dq dest  — absolute x64 jump, no GPRs clobbered
+struct AbsJmp {
+    uint8_t  opcode[6]{ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+    uint64_t dest = 0;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(AbsJmp) == kHookJumpSize, "AbsJmp size must match kHookJumpSize");
+
+// Natural alignment — pack(1) would break PEB/TEB pointer offsets on x64
+struct ThreadBasicInfo {
+    NTSTATUS ExitStatus;
+    PVOID TebBaseAddress;
+    CLIENT_ID ClientId;
+    KAFFINITY AffinityMask;
+    KPRIORITY Priority;
+    KPRIORITY BasePriority;
+};
+
+struct ProcessBasicInfo {
+    NTSTATUS ExitStatus;
+    PPEB PebBaseAddress;
+    ULONG_PTR AffinityMask;
+    KPRIORITY BasePriority;
+    ULONG_PTR UniqueProcessId;
+    ULONG_PTR InheritedFromUniqueProcessId;
+};
+
+std::wstring ToLower(std::wstring s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+    return s;
+}
+
+} // namespace
+
+MemoryManager::MemoryManager(HANDLE process)
+    : m_process(process), m_ntdll_base(nullptr), m_syscall_gadget(nullptr) {
+    HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+    if (!hNtdll) {
+        throw std::runtime_error("Failed to get ntdll handle");
+    }
+    m_ntdll_base = hNtdll;
+    m_syscall_gadget = FindGadget();
+    if (!m_syscall_gadget) {
+        throw std::runtime_error("Failed to find syscall gadget in ntdll");
+    }
+}
+
+void* MemoryManager::FindGadget() {
+    IMAGE_NT_HEADERS64* nt = nullptr;
+    size_t imageSize = 0;
+    if (!LocalImageNt(m_ntdll_base, nt, imageSize)) return nullptr;
+
+    auto* p = static_cast<unsigned char*>(m_ntdll_base);
+    for (size_t i = 0; i + 2 < imageSize; ++i) {
+        if (p[i] == 0x0F && p[i + 1] == 0x05 && p[i + 2] == 0xC3) {
+            return &p[i];
+        }
+    }
+    return nullptr;
+}
+
+uint32_t MemoryManager::GetSsn(const std::string& function_name) {
+    auto it = m_ssn_cache.find(function_name);
+    if (it != m_ssn_cache.end()) return it->second;
+
+    void* func_addr = reinterpret_cast<void*>(
+        GetProcAddress(static_cast<HMODULE>(m_ntdll_base), function_name.c_str()));
+    if (!func_addr) {
+        throw std::runtime_error("Failed to find function: " + function_name);
+    }
+
+    auto* p = static_cast<unsigned char*>(func_addr);
+    uint32_t ssn = 0;
+
+    if (IsCleanSyscallStub(p)) {
+        ssn = ReadSsnFromStub(p);
+    } else {
+        IMAGE_NT_HEADERS64* nt = nullptr;
+        size_t imageSize = 0;
+        if (!LocalImageNt(m_ntdll_base, nt, imageSize)) {
+            throw std::runtime_error("Invalid ntdll PE header");
+        }
+
+        auto* base = static_cast<unsigned char*>(m_ntdll_base);
+        size_t offset = static_cast<size_t>(p - base);
+        bool found = false;
+
+        for (size_t i = 1; i < 512; ++i) {
+            size_t up = offset + i * kStubStride;
+            if (up + 8 < imageSize && IsCleanSyscallStub(base + up)) {
+                ssn = ReadSsnFromStub(base + up) - static_cast<uint32_t>(i);
+                found = true;
+                break;
+            }
+            if (offset >= i * kStubStride) {
+                size_t down = offset - i * kStubStride;
+                if (IsCleanSyscallStub(base + down)) {
+                    ssn = ReadSsnFromStub(base + down) + static_cast<uint32_t>(i);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            throw std::runtime_error("Failed to resolve SSN (hooked stub): " + function_name);
+        }
+    }
+
+    m_ssn_cache.emplace(function_name, ssn);
+    return ssn;
+}
+
+NTSTATUS MemoryManager::Syscall(const char* name,
+                                void* a1, void* a2, void* a3, void* a4,
+                                void* a5, void* a6, void* a7, void* a8,
+                                void* a9, void* a10, void* a11) {
+    return indirect_syscall(GetSsn(name), m_syscall_gadget,
+                            a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+}
+
+void* MemoryManager::Alloc(size_t size, Protection protection, void* preferred) {
+    void* base_address = preferred;
+    size_t region_size = size;
+    uint32_t prot = static_cast<uint32_t>(protection);
+
+    NTSTATUS status = Syscall("NtAllocateVirtualMemory",
+                              m_process, &base_address, nullptr, &region_size,
+                              reinterpret_cast<void*>(static_cast<uintptr_t>(MEM_COMMIT | MEM_RESERVE)),
+                              reinterpret_cast<void*>(static_cast<uintptr_t>(prot)));
+
+    if (status != 0) {
+        if (!preferred) return nullptr;
+        base_address = nullptr;
+        region_size = size;
+        status = Syscall("NtAllocateVirtualMemory",
+                         m_process, &base_address, nullptr, &region_size,
+                         reinterpret_cast<void*>(static_cast<uintptr_t>(MEM_COMMIT | MEM_RESERVE)),
+                         reinterpret_cast<void*>(static_cast<uintptr_t>(prot)));
+        if (status != 0) return nullptr;
+    }
+    return base_address;
+}
+
+void MemoryManager::Dealloc(void* address, size_t /*size*/) {
+    void* base_address = address;
+    size_t region_size = 0;
+    Syscall("NtFreeVirtualMemory",
+            m_process, &base_address, &region_size,
+            reinterpret_cast<void*>(static_cast<uintptr_t>(MEM_RELEASE)));
+}
+
+bool MemoryManager::Read(void* source, void* destination, size_t size) {
+    size_t bytes_read = 0;
+    NTSTATUS status = Syscall("NtReadVirtualMemory",
+                              m_process, source, destination,
+                              reinterpret_cast<void*>(static_cast<uintptr_t>(size)),
+                              &bytes_read);
+    return status == 0 && bytes_read == size;
+}
+
+bool MemoryManager::Write(void* destination, const void* source, size_t size) {
+    size_t bytes_written = 0;
+    NTSTATUS status = Syscall("NtWriteVirtualMemory",
+                              m_process, destination, const_cast<void*>(source),
+                              reinterpret_cast<void*>(static_cast<uintptr_t>(size)),
+                              &bytes_written);
+    return status == 0 && bytes_written == size;
+}
+
+bool MemoryManager::ProtectRaw(void* address, size_t size, uint32_t protection, uint32_t* out_old_protection) {
+    uint32_t old_protect = 0;
+    void* base_address = address;
+    size_t region_size = size;
+    NTSTATUS status = Syscall("NtProtectVirtualMemory",
+                              m_process, &base_address, &region_size,
+                              reinterpret_cast<void*>(static_cast<uintptr_t>(protection)),
+                              &old_protect);
+    if (status == 0 && out_old_protection) {
+        *out_old_protection = old_protect;
+    }
+    return status == 0;
+}
+
+bool MemoryManager::Protect(void* address, size_t size, Protection protection, uint32_t* out_old_protection) {
+    return ProtectRaw(address, size, static_cast<uint32_t>(protection), out_old_protection);
+}
+
+bool MemoryManager::ReplaceCode(void* target, const void* code, size_t size) {
+    if (!target || !code || size == 0) return false;
+
+    uint32_t old_protect = 0;
+    if (!Protect(target, size, Protection::ExecuteReadWrite, &old_protect)) {
+        return false;
+    }
+
+    bool ok = Write(target, code, size);
+    // Restore previous protection (raw PAGE_* — may be outside Protection enum)
+    ProtectRaw(target, size, old_protect);
+    return ok;
+}
+
+bool MemoryManager::Hook(void* target, void* replacement, size_t size,
+                         std::vector<uint8_t>& out_original_bytes, void** out_trampoline) {
+    if (!target || !replacement || !out_trampoline || size < kHookJumpSize) return false;
+
+    *out_trampoline = nullptr;
+    out_original_bytes.resize(size);
+    if (!Read(target, out_original_bytes.data(), size)) {
+        out_original_bytes.clear();
+        return false;
+    }
+
+    const size_t trampSize = size + kHookJumpSize;
+    void* trampoline = Alloc(trampSize, Protection::ReadWrite);
+    if (!trampoline) {
+        out_original_bytes.clear();
+        return false;
+    }
+
+    // trampoline: original prologue + absolute JMP to target+size
+    AbsJmp back{};
+    back.dest = reinterpret_cast<uint64_t>(static_cast<uint8_t*>(target) + size);
+
+    bool built = Write(trampoline, out_original_bytes.data(), size) &&
+                 Write(static_cast<uint8_t*>(trampoline) + size, &back, sizeof(back)) &&
+                 Protect(trampoline, trampSize, Protection::ExecuteRead);
+
+    if (!built) {
+        Dealloc(trampoline);
+        out_original_bytes.clear();
+        return false;
+    }
+
+    std::vector<uint8_t> patch(size, 0x90); // NOP-pad beyond the jump
+    AbsJmp jmp{};
+    jmp.dest = reinterpret_cast<uint64_t>(replacement);
+    std::memcpy(patch.data(), &jmp, sizeof(jmp));
+
+    if (!ReplaceCode(target, patch.data(), size)) {
+        Dealloc(trampoline);
+        out_original_bytes.clear();
+        return false;
+    }
+
+    *out_trampoline = trampoline;
+    return true;
+}
+
+bool MemoryManager::Unhook(void* target, const std::vector<uint8_t>& original_bytes, void* trampoline) {
+    if (!target || original_bytes.empty()) return false;
+
+    if (!ReplaceCode(target, original_bytes.data(), original_bytes.size())) {
+        return false;
+    }
+    if (trampoline) {
+        Dealloc(trampoline);
+    }
+    return true;
+}
+
+HANDLE MemoryManager::CreateThread(void* start, void* arg) {
+    HANDLE hThread = nullptr;
+    NTSTATUS status = Syscall(
+        "NtCreateThreadEx",
+        &hThread,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(THREAD_ALL_ACCESS)),
+        nullptr,
+        m_process,
+        start,
+        arg,
+        nullptr, // CreateFlags = 0
+        nullptr, // ZeroBits
+        nullptr, // StackSize
+        nullptr, // MaximumStackSize
+        nullptr  // AttributeList
+    );
+    if (status != 0) return nullptr;
+    return hThread;
+}
+
+bool MemoryManager::Wait(HANDLE handle, LARGE_INTEGER* timeout) {
+    return Syscall("NtWaitForSingleObject", handle, nullptr, timeout) == 0;
+}
+
+bool MemoryManager::Close(HANDLE handle) {
+    return Syscall("NtClose", handle) == 0;
+}
+
+bool MemoryManager::ThreadExitStatus(HANDLE hThread, NTSTATUS* exitStatus) {
+    ThreadBasicInfo tbi{};
+    NTSTATUS status = Syscall(
+        "NtQueryInformationThread",
+        hThread,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(kThreadBasicInformation)),
+        &tbi,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(sizeof(tbi))),
+        nullptr);
+    if (status != 0) return false;
+    *exitStatus = tbi.ExitStatus;
+    return true;
+}
+
+bool MemoryManager::RemoteCall(void* fn, ULONG_PTR* result,
+                               ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4) {
+    if (!fn || !result) return false;
+
+    void* remoteResult = Alloc(sizeof(ULONG_PTR), Protection::ReadWrite);
+    if (!remoteResult) return false;
+
+    ULONG_PTR zero = 0;
+    if (!Write(remoteResult, &zero, sizeof(zero))) {
+        Dealloc(remoteResult);
+        return false;
+    }
+
+    RemoteCallStub stub{};
+    stub.rcx = a1;
+    stub.rdx = a2;
+    stub.r8 = a3;
+    stub.r9 = a4;
+    stub.fn = reinterpret_cast<uint64_t>(fn);
+    stub.result = reinterpret_cast<uint64_t>(remoteResult);
+
+    void* remoteStub = Alloc(sizeof(stub), Protection::ReadWrite);
+    if (!remoteStub) {
+        Dealloc(remoteResult);
+        return false;
+    }
+
+    bool ok = false;
+    do {
+        if (!Write(remoteStub, &stub, sizeof(stub))) break;
+        if (!Protect(remoteStub, sizeof(stub), Protection::ExecuteRead)) break;
+
+        HANDLE hThread = CreateThread(remoteStub, nullptr);
+        if (!hThread) break;
+
+        ok = Wait(hThread);
+        Close(hThread);
+        if (!ok) break;
+
+        ok = Read(remoteResult, result, sizeof(*result));
+    } while (false);
+
+    Dealloc(remoteStub);
+    Dealloc(remoteResult);
+    return ok;
+}
+
+bool MemoryManager::ReadRemoteStringW(void* remoteBuf, size_t byteLen, std::wstring& out) {
+    if (!remoteBuf || byteLen == 0) {
+        out.clear();
+        return true;
+    }
+    if (byteLen > kMaxRemoteStringBytes) return false;
+    // UNICODE_STRING lengths are even; ignore a trailing odd byte
+    byteLen &= ~static_cast<size_t>(1);
+    size_t chars = byteLen / sizeof(wchar_t);
+    std::vector<wchar_t> buf(chars + 1, L'\0');
+    if (!Read(remoteBuf, buf.data(), byteLen)) return false;
+    out.assign(buf.data(), chars);
+    // Trim at embedded NUL if present
+    size_t nul = out.find(L'\0');
+    if (nul != std::wstring::npos) out.resize(nul);
+    return true;
+}
+
+void* MemoryManager::GetRemoteModule(const wchar_t* moduleName) {
+    ProcessBasicInfo pbi{};
+    NTSTATUS status = Syscall(
+        "NtQueryInformationProcess",
+        m_process,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(kProcessBasicInformation)),
+        &pbi,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(sizeof(pbi))),
+        nullptr);
+    if (status != 0 || !pbi.PebBaseAddress) return nullptr;
+
+    // PEB.Ldr at +0x18 on x64
+    void* ldr = nullptr;
+    if (!Read(reinterpret_cast<uint8_t*>(pbi.PebBaseAddress) + 0x18, &ldr, sizeof(ldr)) || !ldr) {
+        return nullptr;
+    }
+
+    // PEB_LDR_DATA.InLoadOrderModuleList at +0x10
+    LIST_ENTRY head{};
+    if (!Read(reinterpret_cast<uint8_t*>(ldr) + 0x10, &head, sizeof(head))) return nullptr;
+
+    const std::wstring want = ToLower(moduleName);
+    void* current = head.Flink;
+    void* listHead = reinterpret_cast<uint8_t*>(ldr) + 0x10;
+
+    for (int guard = 0; current && current != listHead && guard < 512; ++guard) {
+        // LDR_DATA_TABLE_ENTRY: DllBase +0x30, BaseDllName +0x58
+        void* dllBase = nullptr;
+        if (!Read(reinterpret_cast<uint8_t*>(current) + 0x30, &dllBase, sizeof(dllBase))) break;
+
+        UNICODE_STRING baseName{};
+        if (!Read(reinterpret_cast<uint8_t*>(current) + 0x58, &baseName, sizeof(baseName))) break;
+
+        std::wstring name;
+        if (baseName.Buffer && baseName.Length) {
+            if (baseName.Length > kMaxRemoteStringBytes) break;
+            if (!ReadRemoteStringW(baseName.Buffer, baseName.Length, name)) break;
+        }
+
+        if (ToLower(name) == want) {
+            return dllBase;
+        }
+
+        LIST_ENTRY links{};
+        if (!Read(current, &links, sizeof(links))) break;
+        current = links.Flink;
+    }
+
+    return nullptr;
+}
+
+bool MemoryManager::ReadRemoteNtHeaders(void* moduleBase, IMAGE_NT_HEADERS64& nt) {
+    IMAGE_DOS_HEADER dos{};
+    if (!Read(moduleBase, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return false;
+    if (!ValidPeOffset(dos.e_lfanew)) return false;
+    if (!Read(reinterpret_cast<uint8_t*>(moduleBase) + dos.e_lfanew, &nt, sizeof(nt))) return false;
+    return nt.Signature == IMAGE_NT_SIGNATURE &&
+           nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+}
+
+void* MemoryManager::ResolveForwardedExport(const char* forward, int depth) {
+    if (!forward || depth > kMaxExportForwardDepth) return nullptr;
+
+    char buf[256]{};
+    strncpy_s(buf, forward, _TRUNCATE);
+    char* sep = strchr(buf, '.');
+    if (!sep) return nullptr;
+    *sep = '\0';
+    const char* fwdName = sep + 1;
+
+    std::wstring mod = ToLower(std::wstring(buf, buf + strlen(buf)));
+    EnsureDllExt(mod);
+
+    void* fwdBase = LoadRemoteModule(mod.c_str());
+    if (!fwdBase) return nullptr;
+
+    if (fwdName[0] == '#') {
+        return GetRemoteExportByOrdinal(fwdBase, static_cast<WORD>(atoi(fwdName + 1)), depth + 1);
+    }
+    return GetRemoteExportByName(fwdBase, fwdName, depth + 1);
+}
+
+void* MemoryManager::GetRemoteExport(void* moduleBase, const char* exportName) {
+    return GetRemoteExportByName(moduleBase, exportName, 0);
+}
+
+void* MemoryManager::GetRemoteExportByName(void* moduleBase, const char* exportName, int depth) {
+    if (!moduleBase || !exportName || depth > kMaxExportForwardDepth) return nullptr;
+
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadRemoteNtHeaders(moduleBase, nt)) return nullptr;
+
+    const auto& expDir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!expDir.VirtualAddress || !expDir.Size) return nullptr;
+
+    IMAGE_EXPORT_DIRECTORY exports{};
+    if (!Read(reinterpret_cast<uint8_t*>(moduleBase) + expDir.VirtualAddress, &exports, sizeof(exports))) {
+        return nullptr;
+    }
+
+    if (exports.NumberOfNames > kMaxExportEntries || exports.NumberOfFunctions > kMaxExportEntries) {
+        return nullptr;
+    }
+
+    std::vector<DWORD> names(exports.NumberOfNames);
+    std::vector<WORD> ordinals(exports.NumberOfNames);
+    std::vector<DWORD> functions(exports.NumberOfFunctions);
+
+    if (exports.NumberOfNames) {
+        if (!Read(reinterpret_cast<uint8_t*>(moduleBase) + exports.AddressOfNames,
+                  names.data(), names.size() * sizeof(DWORD))) return nullptr;
+        if (!Read(reinterpret_cast<uint8_t*>(moduleBase) + exports.AddressOfNameOrdinals,
+                  ordinals.data(), ordinals.size() * sizeof(WORD))) return nullptr;
+    }
+    if (exports.NumberOfFunctions) {
+        if (!Read(reinterpret_cast<uint8_t*>(moduleBase) + exports.AddressOfFunctions,
+                  functions.data(), functions.size() * sizeof(DWORD))) return nullptr;
+    }
+
+    DWORD funcRva = 0;
+    for (DWORD i = 0; i < exports.NumberOfNames; ++i) {
+        char nameBuf[256]{};
+        if (!Read(reinterpret_cast<uint8_t*>(moduleBase) + names[i], nameBuf, sizeof(nameBuf) - 1)) {
+            continue;
+        }
+        if (strcmp(nameBuf, exportName) == 0) {
+            WORD ord = ordinals[i];
+            if (ord >= exports.NumberOfFunctions) return nullptr;
+            funcRva = functions[ord];
+            break;
+        }
+    }
+    if (!funcRva) return nullptr;
+
+    if (funcRva >= expDir.VirtualAddress && funcRva < expDir.VirtualAddress + expDir.Size) {
+        char forward[256]{};
+        if (!Read(reinterpret_cast<uint8_t*>(moduleBase) + funcRva, forward, sizeof(forward) - 1)) {
+            return nullptr;
+        }
+        return ResolveForwardedExport(forward, depth);
+    }
+
+    return reinterpret_cast<uint8_t*>(moduleBase) + funcRva;
+}
+
+void* MemoryManager::LoadRemoteModule(const wchar_t* moduleName) {
+    if (!moduleName || !*moduleName) return nullptr;
+
+    void* existing = GetRemoteModule(moduleName);
+    if (existing) return existing;
+
+    void* ntdll = GetRemoteModule(L"ntdll.dll");
+    if (!ntdll) return nullptr;
+
+    void* pLdrLoadDll = GetRemoteExport(ntdll, "LdrLoadDll");
+    if (!pLdrLoadDll) return nullptr;
+
+    size_t chars = wcslen(moduleName);
+    if (chars == 0 || chars > 0x7FFE) return nullptr; // USHORT Length limit
+    size_t bytes = (chars + 1) * sizeof(wchar_t);
+
+    void* remoteName = Alloc(bytes, Protection::ReadWrite);
+    if (!remoteName) return nullptr;
+    if (!Write(remoteName, moduleName, bytes)) {
+        Dealloc(remoteName);
+        return nullptr;
+    }
+
+    UNICODE_STRING us{};
+    us.Buffer = static_cast<PWSTR>(remoteName);
+    us.Length = static_cast<USHORT>(chars * sizeof(wchar_t));
+    us.MaximumLength = static_cast<USHORT>(bytes);
+
+    void* remoteUs = Alloc(sizeof(UNICODE_STRING), Protection::ReadWrite);
+    void* remoteBase = Alloc(sizeof(void*), Protection::ReadWrite);
+    if (!remoteUs || !remoteBase) {
+        if (remoteUs) Dealloc(remoteUs);
+        if (remoteBase) Dealloc(remoteBase);
+        Dealloc(remoteName);
+        return nullptr;
+    }
+
+    void* zero = nullptr;
+    if (!Write(remoteUs, &us, sizeof(us)) || !Write(remoteBase, &zero, sizeof(zero))) {
+        Dealloc(remoteUs);
+        Dealloc(remoteBase);
+        Dealloc(remoteName);
+        return nullptr;
+    }
+
+    // LdrLoadDll(NULL, NULL, &DllName, &BaseAddress)
+    ULONG_PTR status = 0;
+    bool ok = RemoteCall(pLdrLoadDll, &status,
+                         0, 0,
+                         reinterpret_cast<ULONG_PTR>(remoteUs),
+                         reinterpret_cast<ULONG_PTR>(remoteBase));
+
+    void* base = nullptr;
+    if (ok && status == 0) {
+        Read(remoteBase, &base, sizeof(base));
+    }
+
+    Dealloc(remoteUs);
+    Dealloc(remoteBase);
+    Dealloc(remoteName);
+    return base;
+}
+
+void* MemoryManager::GetRemoteExport(void* moduleBase, WORD ordinal) {
+    return GetRemoteExportByOrdinal(moduleBase, ordinal, 0);
+}
+
+void* MemoryManager::GetRemoteExportByOrdinal(void* moduleBase, WORD ordinal, int depth) {
+    if (!moduleBase || depth > kMaxExportForwardDepth) return nullptr;
+
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadRemoteNtHeaders(moduleBase, nt)) return nullptr;
+
+    const auto& expDir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!expDir.VirtualAddress || !expDir.Size) return nullptr;
+
+    IMAGE_EXPORT_DIRECTORY exports{};
+    if (!Read(reinterpret_cast<uint8_t*>(moduleBase) + expDir.VirtualAddress, &exports, sizeof(exports))) {
+        return nullptr;
+    }
+
+    if (exports.NumberOfFunctions > kMaxExportEntries) return nullptr;
+    if (ordinal < exports.Base) return nullptr;
+
+    DWORD idx = static_cast<DWORD>(ordinal) - exports.Base;
+    if (idx >= exports.NumberOfFunctions) return nullptr;
+
+    DWORD funcRva = 0;
+    if (!Read(reinterpret_cast<uint8_t*>(moduleBase) + exports.AddressOfFunctions + idx * sizeof(DWORD),
+              &funcRva, sizeof(funcRva)) || !funcRva) {
+        return nullptr;
+    }
+
+    if (funcRva >= expDir.VirtualAddress && funcRva < expDir.VirtualAddress + expDir.Size) {
+        char forward[256]{};
+        if (!Read(reinterpret_cast<uint8_t*>(moduleBase) + funcRva, forward, sizeof(forward) - 1)) {
+            return nullptr;
+        }
+        return ResolveForwardedExport(forward, depth);
+    }
+
+    return reinterpret_cast<uint8_t*>(moduleBase) + funcRva;
+}
+
+MemoryManager::Pattern MemoryManager::ParsePattern(const std::string& pattern) {
+    Pattern p;
+    std::stringstream ss(pattern);
+    std::string byte_str;
+    while (ss >> byte_str) {
+        if (byte_str == "?" || byte_str == "??") {
+            p.bytes.push_back(0);
+            p.mask.push_back(false);
+        } else {
+            try {
+                size_t consumed = 0;
+                unsigned long value = std::stoul(byte_str, &consumed, 16);
+                if (consumed != byte_str.size() || value > 0xFF) {
+                    p.bytes.clear();
+                    p.mask.clear();
+                    return p;
+                }
+                p.bytes.push_back(static_cast<uint8_t>(value));
+                p.mask.push_back(true);
+            } catch (const std::exception&) {
+                p.bytes.clear();
+                p.mask.clear();
+                return p;
+            }
+        }
+    }
+    return p;
+}
+
+uintptr_t MemoryManager::FindPattern(uintptr_t start, size_t size, const std::string& pattern_str) {
+    if (size == 0 || size > kMaxPatternScanBytes) return 0;
+
+    Pattern pattern = ParsePattern(pattern_str);
+    if (pattern.bytes.empty() || size < pattern.bytes.size()) return 0;
+
+    std::vector<uint8_t> buffer(size);
+    if (!Read(reinterpret_cast<void*>(start), buffer.data(), size)) return 0;
+
+    for (size_t i = 0; i <= size - pattern.bytes.size(); ++i) {
+        bool found = true;
+        for (size_t j = 0; j < pattern.bytes.size(); ++j) {
+            if (pattern.mask[j] && buffer[i + j] != pattern.bytes[j]) {
+                found = false;
+                break;
+            }
+        }
+        if (found) return start + i;
+    }
+    return 0;
+}
+
+} // namespace qmem

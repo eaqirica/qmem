@@ -1,0 +1,31 @@
+# Build artifacts
+build/
+bin/
+obj/
+
+# Visual Studio files
+.vs/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.suo
+*.user
+*.pdb
+*.idb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+
+# CMake files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+cmake_uninstall.cmake
+
+# OS files
+Thumbs.db
+desktop.ini

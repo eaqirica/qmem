@@ -16,7 +16,7 @@
     - **Pattern Scanning:** Efficient signature-based memory searching.
 - **Inline Hooking:** A sophisticated hooking mechanism using absolute 64-bit jumps, allowing for intercepting function calls with a minimal footprint.
 
-### 💉 DLL Injection
+### 💉 Advanced DLL Injection
 - **Manual Mapping:** A complete, high-fidelity manual mapper that handles:
     - PE header parsing and section mapping.
     - Base relocation application.
@@ -24,6 +24,9 @@
     - TLS (Thread Local Storage) callback execution.
     - Exception table registration (`RtlAddFunctionTable`).
     - `DllMain` invocation.
+- **Thread Hijacking:** Suspends a remote thread, modifies its context to execute arbitrary code, and restores the original state.
+- **Asynchronous Injection (APC):** Uses User APCs (including special non-alertable APCs for modern Windows) or classic APCs to execute code in a remote thread.
+- **Module Stomping:** Overwrites an existing loaded module in a target process with a new DLL to evade detection.
 - **LdrLoadDll Injection:** Efficiently loads modules in a target process using `LdrLoadDll` via `RemoteCall`.
 
 ### 🔍 Remote Process Exploration
@@ -69,20 +72,20 @@
 - `tests/`: Unit tests for various functionalities.
 - `build/`: Build artifacts (generated).
 
-## 📖 Usage Example
+## 📖 Usage Examples
+
+### Basic Memory Management
 
 ```cpp
 #include <qmem/qmem.hpp>
-#include <qmem/injector.hpp>
 #include <windows.h>
 #include <iostream>
 
 int main() {
     try {
-        // Initialize MemoryManager for the current process
         qmem::MemoryManager mm(GetCurrentProcess());
 
-        // 1. Example: Memory Allocation & I/O
+        // 1. Memory Allocation & I/O
         void* buffer = mm.Alloc(1024, qmem::Protection::ReadWrite);
         if (buffer) {
             int value = 42;
@@ -95,23 +98,61 @@ int main() {
             mm.Dealloc(buffer);
         }
 
-        // 2. Example: Pattern Scanning
+        // 2. Pattern Scanning
         // (Assuming we wrote a pattern to memory elsewhere)
         uintptr_t found_addr = mm.FindPattern(reinterpret_cast<uintptr_t>(buffer), 1024, "48 8B 05 ?? ?? ?? ??");
         if (found_addr) {
             std::cout << "[+] Pattern found at: " << (void*)found_addr << std::endl;
         }
 
-        // 3. Example: DLL Injection (Manual Map)
-        HANDLE hTargetProcess = /* ... get target process handle ... */;
-        if (qmem::Injector::InjectManualMap(mm, hTargetProcess, "C:\\path\\to\\your.dll")) {
-            std::cout << "[+] Successfully injected DLL via manual mapping!" << std::endl;
+    } catch (const std::exception& e) {
+        std::cerr << "[-] Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+### Advanced Injection Techniques
+
+```cpp
+#include <qmem/injector.hpp>
+#include <qmem/qmem.hpp>
+#include <windows.h>
+#include <iostream>
+
+int main() {
+    try {
+        qmem::MemoryManager mm(GetCurrentProcess());
+        HANDLE hTarget = /* ... get target process handle ... */;
+
+        // 1. Manual Mapping
+        if (qmem::Injector::InjectManualMap(mm, hTarget, "C:\\path\\to\\your.dll")) {
+            std::cout << "[+] Successfully injected via Manual Map!" << std::endl;
+        }
+
+        // 2. APC Injection (Asynchronous)
+        // Uses User APCs for modern Windows or classic APCs as fallback
+        void* remoteFn = /* ... address of function to call ... */;
+        if (qmem::Injector::InjectAPC(mm, hTarget, remoteFn, 0x1, 0x2, 0)) {
+            std::cout << "[+] Successfully injected via APC!" << std::endl;
+        }
+
+        // 3. Thread Hijacking (Synchronous)
+        // Suspends a thread, executes code, and restores context
+        HANDLE hThread = /* ... get target thread handle ... */;
+        if (qmem::Injector::InjectThreadHijack(mm, hTarget, remoteFn, 0x1, 0x2, 0, hThread)) {
+            std::cout << "[+] Successfully injected via Thread Hijack!" << std::endl;
+        }
+
+        // 4. Module Stomping
+        // Overwrites an existing module with the target DLL
+        if (qmem::Injector::InjectModuleStomp(mm, hTarget, "user32.dll", "C:\\path\\to\\your.dll")) {
+            std::cout << "[+] Successfully injected via Module Stomp!" << std::endl;
         }
 
     } catch (const std::exception& e) {
         std::cerr << "[-] Error: " << e.what() << std::endl;
     }
-
     return 0;
 }
 ```

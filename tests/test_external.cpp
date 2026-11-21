@@ -4,10 +4,10 @@
 
 int main() {
     try {
-        // Create a MemoryManager for the current process via OpenProcess
-        HANDLE hProcess = OpenProcess(PROCESS_ALL_ACCESS, FALSE, GetCurrentProcessId());
-        if (!hProcess) {
-            std::cerr << "[-] Failed to open current process" << std::endl;
+        // Create a MemoryManager for the current process
+        HANDLE hProcess = GetCurrentProcess();
+        if (hProcess == NULL) {
+            std::cerr << "[-] Failed to get current process handle" << std::endl;
             return 1;
         }
 

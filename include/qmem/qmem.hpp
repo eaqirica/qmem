@@ -39,16 +39,15 @@ public:
 
     bool ReplaceCode(void* target, const void* code, size_t size);
 
-    // Inline hook: JMP to replacement. size >= kHookJumpSize, instruction-aligned.
-    // out_trampoline: stolen bytes + JMP back to target+size (call original through it).
-    // Stolen bytes must not contain unrelocated RIP-relative / relative control flow.
+    // Inline hook: absolute JMP to replacement.
+    // size == 0: auto-steal instructions via LDE until >= kHookJumpSize.
+    // size  > 0: caller-specified byte count (must be instruction-aligned).
+    // Trampoline relocates RIP-relative and near relative call/jmp immediates.
     bool Hook(void* target, void* replacement, size_t size,
               std::vector<uint8_t>& out_original_bytes, void** out_trampoline);
 
-    // Restore original bytes; frees trampoline if non-null.
     bool Unhook(void* target, const std::vector<uint8_t>& original_bytes, void* trampoline = nullptr);
 
-    // Call remote fn(a1..a4); full 64-bit return via remote buffer
     bool RemoteCall(void* fn, ULONG_PTR* result,
                     ULONG_PTR a1 = 0, ULONG_PTR a2 = 0,
                     ULONG_PTR a3 = 0, ULONG_PTR a4 = 0);
@@ -62,10 +61,11 @@ public:
     void* GetRemoteExport(void* moduleBase, const char* exportName);
     void* GetRemoteExport(void* moduleBase, WORD ordinal);
 
-    // LdrLoadDll in the target (ntdll); returns existing base if already loaded
     void* LoadRemoteModule(const wchar_t* moduleName);
 
     uintptr_t FindPattern(uintptr_t start, size_t size, const std::string& pattern);
+    // Scan SizeOfImage of a loaded remote module (e.g. L"game.dll")
+    uintptr_t FindPatternInModule(const wchar_t* moduleName, const std::string& pattern);
 
     NTSTATUS Syscall(const char* name,
                      void* a1 = nullptr, void* a2 = nullptr, void* a3 = nullptr, void* a4 = nullptr,

@@ -33,5 +33,23 @@ target_link_libraries(test_notepad qmem)
 add_executable(test_advanced tests/test_advanced.cpp)
 target_link_libraries(test_advanced qmem)
 
+add_executable(test_hook tests/test_hook.cpp)
+target_link_libraries(test_hook qmem)
+
+add_executable(payload_marker tests/payload_marker.cpp)
+
+add_executable(test_spawn tests/test_spawn.cpp)
+target_link_libraries(test_spawn qmem)
+add_dependencies(test_spawn payload_marker)
+
+add_custom_command(TARGET test_spawn POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:payload_marker>
+        $<TARGET_FILE_DIR:test_spawn>/payload_marker.exe
+)
+
 add_test(NAME notepad_test COMMAND test_notepad)
 add_test(NAME advanced_test COMMAND test_advanced)
+add_test(NAME hook_test COMMAND test_hook)
+add_test(NAME injection_test COMMAND test_injection)
+add_test(NAME spawn_test COMMAND test_spawn)

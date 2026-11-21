@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdlib>
+#include <climits>
 #include <cwctype>
 
 namespace qmem {
@@ -284,44 +285,295 @@ bool MemoryManager::ReplaceCode(void* target, const void* code, size_t size) {
     return ok;
 }
 
-bool MemoryManager::Hook(void* target, void* replacement, size_t size,
-                         std::vector<uint8_t>& out_original_bytes, void** out_trampoline) {
-    if (!target || !replacement || !out_trampoline || size < kHookJumpSize) return false;
+namespace {
 
-    *out_trampoline = nullptr;
-    out_original_bytes.resize(size);
-    if (!Read(target, out_original_bytes.data(), size)) {
-        out_original_bytes.clear();
-        return false;
+struct DecodedInsn {
+    size_t length = 0;
+    bool ripRelative = false;
+    bool rel32Branch = false; // E8/E9
+    bool shortBranch = false; // EB / Jcc short
+    size_t dispOffset = 0;    // offset of disp32/rel32 within insn
+    size_t immSize = 0;
+};
+
+bool IsRex(uint8_t b) { return (b & 0xF0) == 0x40; }
+
+DecodedInsn DecodeInsn64Clean(const uint8_t* code, size_t maxLen) {
+    DecodedInsn out{};
+    if (!code || maxLen == 0) return out;
+
+    size_t i = 0;
+    bool has66 = false, has67 = false, rexW = false;
+
+    while (i < maxLen) {
+        uint8_t b = code[i];
+        if (b == 0x66) { has66 = true; ++i; continue; }
+        if (b == 0x67) { has67 = true; ++i; continue; }
+        if (b == 0xF0 || b == 0xF2 || b == 0xF3) { ++i; continue; }
+        if (IsRex(b)) { rexW = (b & 0x08) != 0; ++i; continue; }
+        break;
+    }
+    if (i >= maxLen) return out;
+
+    auto done = [&](size_t len) {
+        out.length = len;
+        return out;
+    };
+
+    uint8_t op = code[i++];
+
+    if (op == 0x90 || op == 0xC3 || op == 0xCC || op == 0xC9 ||
+        (op >= 0x50 && op <= 0x5F))
+        return done(i);
+
+    if (op == 0xE8 || op == 0xE9) {
+        if (i + 4 > maxLen) return {};
+        out.rel32Branch = true;
+        out.dispOffset = i;
+        return done(i + 4);
+    }
+    if (op == 0xEB || (op >= 0x70 && op <= 0x7F)) {
+        if (i + 1 > maxLen) return {};
+        out.shortBranch = true;
+        out.dispOffset = i;
+        return done(i + 1);
+    }
+    if (op == 0x6A) { if (i + 1 > maxLen) return {}; return done(i + 1); }
+    if (op == 0x68) { if (i + 4 > maxLen) return {}; return done(i + 4); }
+
+    if (op >= 0xB0 && op <= 0xB7) { if (i + 1 > maxLen) return {}; return done(i + 1); }
+    if (op >= 0xB8 && op <= 0xBF) {
+        size_t imm = rexW ? 8 : (has66 ? 2 : 4);
+        if (i + imm > maxLen) return {};
+        return done(i + imm);
     }
 
-    const size_t trampSize = size + kHookJumpSize;
+    bool twoByte = false;
+    if (op == 0x0F) {
+        if (i >= maxLen) return {};
+        op = code[i++];
+        twoByte = true;
+        if (op >= 0x80 && op <= 0x8F) {
+            if (i + 4 > maxLen) return {};
+            out.rel32Branch = true;
+            out.dispOffset = i;
+            return done(i + 4);
+        }
+    }
+
+    // Immediate size after ModRM for group ops
+    size_t immAfter = 0;
+    if (!twoByte) {
+        if (op >= 0x80 && op <= 0x81) immAfter = has66 ? 2 : 4;
+        else if (op == 0x83 || op == 0xC1 || op == 0xC0) immAfter = 1;
+        else if (op == 0xF6) immAfter = 0; // /0 has imm8 — handled via reg below approx
+        else if (op == 0xC6) immAfter = 1;
+        else if (op == 0xC7) immAfter = has66 ? 2 : 4;
+    }
+
+    // Require ModRM for remaining
+    if (i >= maxLen) return {};
+    uint8_t modrm = code[i++];
+    uint8_t mod = (modrm >> 6) & 3;
+    uint8_t reg = (modrm >> 3) & 7;
+    uint8_t rm = modrm & 7;
+
+    if (!twoByte && op == 0xF6 && reg == 0) immAfter = 1;
+    if (!twoByte && op == 0xF7 && reg == 0) immAfter = has66 ? 2 : 4;
+
+    if (mod != 3 && rm == 4 && !has67) {
+        if (i >= maxLen) return {};
+        uint8_t sib = code[i++];
+        uint8_t base = sib & 7;
+        if (base == 5 && mod == 0) {
+            if (i + 4 > maxLen) return {};
+            i += 4;
+        }
+    }
+
+    if (mod == 0 && rm == 5 && !has67) {
+        out.ripRelative = true;
+        out.dispOffset = i;
+        if (i + 4 > maxLen) return {};
+        i += 4;
+    } else if (mod == 1) {
+        if (i + 1 > maxLen) return {};
+        i += 1;
+    } else if (mod == 2) {
+        if (i + 4 > maxLen) return {};
+        i += 4;
+    }
+
+    if (immAfter) {
+        if (i + immAfter > maxLen) return {};
+        i += immAfter;
+    }
+
+    (void)reg;
+    (void)twoByte;
+    return done(i);
+}
+
+bool RelocateInsn(uint8_t* dst, const uint8_t* src, const DecodedInsn& insn,
+                  uintptr_t srcAddr, uintptr_t dstAddr) {
+    std::memcpy(dst, src, insn.length);
+
+    if (insn.ripRelative || insn.rel32Branch) {
+        int32_t oldRel = *reinterpret_cast<const int32_t*>(src + insn.dispOffset);
+        uintptr_t targetAbs = srcAddr + insn.length + static_cast<intptr_t>(oldRel);
+        intptr_t newRel = static_cast<intptr_t>(targetAbs) -
+                          static_cast<intptr_t>(dstAddr + insn.length);
+        if (newRel < INT32_MIN || newRel > INT32_MAX) return false;
+        *reinterpret_cast<int32_t*>(dst + insn.dispOffset) = static_cast<int32_t>(newRel);
+    } else if (insn.shortBranch) {
+        int8_t oldRel = static_cast<int8_t>(src[insn.dispOffset]);
+        uintptr_t targetAbs = srcAddr + insn.length + oldRel;
+        // Short branch must still land inside the relocated copy's reachable ±127
+        // from the new location — usually these jump within the stolen region; reject otherwise.
+        intptr_t newRel = static_cast<intptr_t>(targetAbs) -
+                          static_cast<intptr_t>(dstAddr + insn.length);
+        if (newRel < INT8_MIN || newRel > INT8_MAX) return false;
+        dst[insn.dispOffset] = static_cast<uint8_t>(static_cast<int8_t>(newRel));
+    }
+    return true;
+}
+
+bool BuildRelocatedTrampoline(uint8_t* dst, const uint8_t* src, size_t stolen,
+                              uintptr_t srcBase, uintptr_t dstBase) {
+    size_t off = 0;
+    while (off < stolen) {
+        DecodedInsn insn = DecodeInsn64Clean(src + off, stolen - off);
+        if (insn.length == 0 || off + insn.length > stolen) return false;
+        if (!RelocateInsn(dst + off, src + off, insn, srcBase + off, dstBase + off)) {
+            return false;
+        }
+        off += insn.length;
+    }
+    return off == stolen;
+}
+
+size_t StealPrologue(const uint8_t* code, size_t maxScan, size_t minBytes) {
+    size_t off = 0;
+    while (off < minBytes) {
+        DecodedInsn insn = DecodeInsn64Clean(code + off, maxScan - off);
+        if (insn.length == 0) return 0;
+        off += insn.length;
+        if (off > maxScan) return 0;
+    }
+    size_t check = 0;
+    while (check < off) {
+        DecodedInsn insn = DecodeInsn64Clean(code + check, off - check);
+        if (insn.length == 0) return 0;
+        if (insn.shortBranch) {
+            int8_t rel = static_cast<int8_t>(code[check + insn.dispOffset]);
+            intptr_t target = static_cast<intptr_t>(check + insn.length) + rel;
+            if (target < 0 || static_cast<size_t>(target) > off) return 0;
+        }
+        check += insn.length;
+    }
+    return off;
+}
+
+// Follow incremental-linker / import JMP thunks to the real function body.
+bool ResolveCodeTarget(MemoryManager& mm, void* entry, void** outReal) {
+    void* cur = entry;
+    for (int depth = 0; depth < 8; ++depth) {
+        uint8_t b[16]{};
+        if (!mm.Read(cur, b, sizeof(b))) return false;
+
+        // jmp rel32
+        if (b[0] == 0xE9) {
+            int32_t rel = *reinterpret_cast<int32_t*>(b + 1);
+            cur = static_cast<uint8_t*>(cur) + 5 + rel;
+            continue;
+        }
+        // jmp rel8
+        if (b[0] == 0xEB) {
+            int8_t rel = static_cast<int8_t>(b[1]);
+            cur = static_cast<uint8_t*>(cur) + 2 + rel;
+            continue;
+        }
+        // jmp qword ptr [rip+0] ; dq abs  (FF 25 00 00 00 00 + imm64) — common for imports
+        if (b[0] == 0xFF && b[1] == 0x25) {
+            int32_t rel = *reinterpret_cast<int32_t*>(b + 2);
+            void* slot = static_cast<uint8_t*>(cur) + 6 + rel;
+            uint64_t abs = 0;
+            if (!mm.Read(slot, &abs, sizeof(abs)) || abs == 0) return false;
+            cur = reinterpret_cast<void*>(static_cast<uintptr_t>(abs));
+            continue;
+        }
+        break;
+    }
+    *outReal = cur;
+    return cur != nullptr;
+}
+
+} // namespace
+
+bool MemoryManager::Hook(void* target, void* replacement, size_t size,
+                         std::vector<uint8_t>& out_original_bytes, void** out_trampoline) {
+    if (!target || !replacement || !out_trampoline) return false;
+
+    *out_trampoline = nullptr;
+
+    void* realTarget = nullptr;
+    if (!ResolveCodeTarget(*this, target, &realTarget) || !realTarget) return false;
+
+    constexpr size_t kMaxSteal = 64;
+    uint8_t prologue[kMaxSteal]{};
+    if (!Read(realTarget, prologue, kMaxSteal)) return false;
+
+    size_t stolen = size;
+    if (stolen == 0) {
+        stolen = StealPrologue(prologue, kMaxSteal, kHookJumpSize);
+        if (stolen < kHookJumpSize) return false;
+    } else if (stolen < kHookJumpSize || stolen > kMaxSteal) {
+        return false;
+    } else {
+        size_t off = 0;
+        while (off < stolen) {
+            DecodedInsn insn = DecodeInsn64Clean(prologue + off, stolen - off);
+            if (insn.length == 0) return false;
+            off += insn.length;
+        }
+        if (off != stolen) return false;
+    }
+
+    out_original_bytes.assign(prologue, prologue + stolen);
+
+    const size_t trampSize = stolen + kHookJumpSize;
     void* trampoline = Alloc(trampSize, Protection::ReadWrite);
     if (!trampoline) {
         out_original_bytes.clear();
         return false;
     }
 
-    // trampoline: original prologue + absolute JMP to target+size
-    AbsJmp back{};
-    back.dest = reinterpret_cast<uint64_t>(static_cast<uint8_t*>(target) + size);
-
-    bool built = Write(trampoline, out_original_bytes.data(), size) &&
-                 Write(static_cast<uint8_t*>(trampoline) + size, &back, sizeof(back)) &&
-                 Protect(trampoline, trampSize, Protection::ExecuteRead);
-
-    if (!built) {
+    std::vector<uint8_t> trampBytes(trampSize, 0x90);
+    if (!BuildRelocatedTrampoline(trampBytes.data(), prologue, stolen,
+                                  reinterpret_cast<uintptr_t>(realTarget),
+                                  reinterpret_cast<uintptr_t>(trampoline))) {
         Dealloc(trampoline);
         out_original_bytes.clear();
         return false;
     }
 
-    std::vector<uint8_t> patch(size, 0x90); // NOP-pad beyond the jump
+    AbsJmp back{};
+    back.dest = reinterpret_cast<uint64_t>(static_cast<uint8_t*>(realTarget) + stolen);
+    std::memcpy(trampBytes.data() + stolen, &back, sizeof(back));
+
+    if (!Write(trampoline, trampBytes.data(), trampSize) ||
+        !Protect(trampoline, trampSize, Protection::ExecuteRead)) {
+        Dealloc(trampoline);
+        out_original_bytes.clear();
+        return false;
+    }
+
+    std::vector<uint8_t> patch(stolen, 0x90);
     AbsJmp jmp{};
     jmp.dest = reinterpret_cast<uint64_t>(replacement);
     std::memcpy(patch.data(), &jmp, sizeof(jmp));
 
-    if (!ReplaceCode(target, patch.data(), size)) {
+    if (!ReplaceCode(realTarget, patch.data(), stolen)) {
         Dealloc(trampoline);
         out_original_bytes.clear();
         return false;
@@ -334,7 +586,26 @@ bool MemoryManager::Hook(void* target, void* replacement, size_t size,
 bool MemoryManager::Unhook(void* target, const std::vector<uint8_t>& original_bytes, void* trampoline) {
     if (!target || original_bytes.empty()) return false;
 
-    if (!ReplaceCode(target, original_bytes.data(), original_bytes.size())) {
+    // Hook patches the resolved body; after hook the site starts with FF 25 (AbsJmp).
+    // Walk thunks only while the current site is still a relative/indirect jmp chain.
+    void* patchSite = target;
+    for (int depth = 0; depth < 8; ++depth) {
+        uint8_t b[16]{};
+        if (!Read(patchSite, b, sizeof(b))) return false;
+        if (b[0] == 0xFF && b[1] == 0x25) break; // our abs jmp or import abs jmp
+        if (b[0] == 0xE9) {
+            int32_t rel = *reinterpret_cast<int32_t*>(b + 1);
+            patchSite = static_cast<uint8_t*>(patchSite) + 5 + rel;
+            continue;
+        }
+        if (b[0] == 0xEB) {
+            patchSite = static_cast<uint8_t*>(patchSite) + 2 + static_cast<int8_t>(b[1]);
+            continue;
+        }
+        break;
+    }
+
+    if (!ReplaceCode(patchSite, original_bytes.data(), original_bytes.size())) {
         return false;
     }
     if (trampoline) {
@@ -748,6 +1019,19 @@ uintptr_t MemoryManager::FindPattern(uintptr_t start, size_t size, const std::st
         if (found) return start + i;
     }
     return 0;
+}
+
+uintptr_t MemoryManager::FindPatternInModule(const wchar_t* moduleName, const std::string& pattern) {
+    if (!moduleName || !*moduleName) return 0;
+    void* base = GetRemoteModule(moduleName);
+    if (!base) return 0;
+
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadRemoteNtHeaders(base, nt)) return 0;
+
+    size_t imageSize = nt.OptionalHeader.SizeOfImage;
+    if (imageSize == 0) return 0;
+    return FindPattern(reinterpret_cast<uintptr_t>(base), imageSize, pattern);
 }
 
 } // namespace qmem

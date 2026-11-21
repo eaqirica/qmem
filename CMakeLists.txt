@@ -30,4 +30,8 @@ add_test(NAME external_test COMMAND test_external)
 add_executable(test_notepad tests/test_notepad.cpp)
 target_link_libraries(test_notepad qmem)
 
+add_executable(test_advanced tests/test_advanced.cpp)
+target_link_libraries(test_advanced qmem)
+
 add_test(NAME notepad_test COMMAND test_notepad)
+add_test(NAME advanced_test COMMAND test_advanced)

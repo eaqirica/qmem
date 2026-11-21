@@ -28,6 +28,8 @@
 - **Asynchronous Injection (APC):** Uses User APCs (including special non-alertable APCs for modern Windows) or classic APCs to execute code in a remote thread.
 - **Module Stomping:** Overwrites an existing loaded module in a target process with a new DLL to evade detection.
 - **LdrLoadDll Injection:** Efficiently loads modules in a target process using `LdrLoadDll` via `RemoteCall`.
+- **Process Hollowing:** Creates a new process in a suspended state and replaces its image with a payload.
+- **Doppelgänger Injection:** Uses Transactional NTFS (TxF) or "ghostly" hollowing to inject a payload into a process with minimal footprint.
 
 ### 🔍 Remote Process Exploration
 - **Module Discovery:** Locate loaded modules in a remote process by name.
@@ -140,14 +142,46 @@ int main() {
         // 3. Thread Hijacking (Synchronous)
         // Suspends a thread, executes code, and restores context
         HANDLE hThread = /* ... get target thread handle ... */;
-        if (qmem::Injector::InjectThreadHijack(mm, hTarget, remoteFn, 0x1, 0x2, 0, hThread)) {
+        qmem::RemoteStub hijackStub{};
+        if (qmem::Injector::InjectThreadHijack(mm, hTarget, remoteFn, 0x1, 0x2, 0, hThread, &hijackStub)) {
             std::cout << "[+] Successfully injected via Thread Hijack!" << std::endl;
+            // Note: When using hijack with an outStub, you must WaitAndFreeStub
+            qmem::Injector::WaitAndFreeStub(mm, hijackStub);
         }
 
         // 4. Module Stomping
-        // Overwrites an existing module with the target DLL
+        // Overwrites an existing loaded module with the target DLL
         if (qmem::Injector::InjectModuleStomp(mm, hTarget, "user32.dll", "C:\\path\\to\\your.dll")) {
             std::cout << "[+] Successfully injected via Module Stomp!" << std::endl;
+        }
+
+    } catch (const std::exception& e) {
+        std::cerr << "[-] Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+### Process Spawning & Hollowing
+
+```cpp
+#include <qmem/injector.hpp>
+#include <iostream>
+
+int main() {
+    try {
+        // 1. Process Hollowing
+        qmem::SpawnedProcess hollowed;
+        if (qmem::Injector::ProcessHollow(L"C:\\Windows\\System32\\notepad.exe", "C:\\path\\to\\payload.exe", hollowed)) {
+            std::cout << "[+] Successfully hollowed process: " << hollowed.pid << std::endl;
+            // ... use hollowed.hProcess ...
+        }
+
+        // 2. Doppelgänger Injection
+        qmem::SpawnedProcess doppelganger;
+        if (qmem::Injector::ProcessDoppelgang(L"C:\\Windows\\System32\\notepad.exe", "C:\\path\\to\\payload.exe", doppelganger)) {
+            std::cout << "[+] Successfully dopplegänger injected: " << doppelganger.pid << std::endl;
+            // ... use doppelganger.hProcess ...
         }
 
     } catch (const std::exception& e) {

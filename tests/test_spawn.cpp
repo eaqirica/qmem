@@ -5,12 +5,6 @@
 
 namespace {
 
-std::wstring GetSystemHost() {
-    wchar_t sys[MAX_PATH]{};
-    GetSystemDirectoryW(sys, MAX_PATH);
-    return std::wstring(sys) + L"\\notepad.exe";
-}
-
 std::string ExeDirPayload() {
     char path[MAX_PATH]{};
     GetModuleFileNameA(nullptr, path, MAX_PATH);
@@ -42,7 +36,6 @@ void Cleanup(qmem::SpawnedProcess& sp) {
 
 int main() {
     try {
-        const std::wstring host = GetSystemHost();
         const std::string payload = ExeDirPayload();
         const std::wstring payloadW = ExeDirPayloadW();
 
@@ -100,7 +93,6 @@ int main() {
             })) {
             return 1;
         }
-        (void)host;
 
         std::cout << "[***] SPAWN TESTS PASSED [***]" << std::endl;
         return 0;

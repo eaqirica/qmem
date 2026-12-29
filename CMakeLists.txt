@@ -3,8 +3,8 @@ project(qmem VERSION 1.0 LANGUAGES CXX ASM_MASM)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-include_directories(include)
+set(CMAKE_CXX_EXTENSIONS OFF)
+add_compile_options(/W4)
 
 set(LIB_SOURCES
     src/qmem.cpp
@@ -14,6 +14,7 @@ set(LIB_SOURCES
 )
 
 add_library(qmem STATIC ${LIB_SOURCES})
+target_include_directories(qmem PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 enable_testing()
 
@@ -54,7 +55,7 @@ target_link_libraries(test_shellcode qmem)
 
 add_library(payload_dll SHARED tests/payload_dll.cpp)
 # No DllMain/CRT — safe under reflective/manual map in tests
-set_target_properties(payload_dll PROPERTIES LINK_FLAGS "/NOENTRY /DYNAMICBASE")
+target_link_options(payload_dll PRIVATE /NOENTRY /DYNAMICBASE)
 target_compile_options(payload_dll PRIVATE /GS-)
 
 add_executable(test_reflective tests/test_reflective.cpp)
@@ -65,6 +66,10 @@ add_custom_command(TARGET test_reflective POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         $<TARGET_FILE:payload_dll>
         $<TARGET_FILE_DIR:test_reflective>/payload_dll.dll
+    # ctest runs with CMAKE_CURRENT_BINARY_DIR as working directory
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:payload_dll>
+        ${CMAKE_CURRENT_BINARY_DIR}/payload_dll.dll
 )
 
 add_executable(payload_marker tests/payload_marker.cpp)

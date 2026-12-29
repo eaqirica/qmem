@@ -105,9 +105,9 @@ std::string Logger::timestamp() {
     const std::time_t t = clock::to_time_t(now);
     std::tm local{};
 #if defined(_WIN32)
-    localtime_s(&local, &t);
+    if (localtime_s(&local, &t) != 0) return {};
 #else
-    localtime_r(&t, &local);
+    if (localtime_r(&t, &local) == nullptr) return {};
 #endif
     std::ostringstream oss;
     oss << std::put_time(&local, "%Y-%m-%d %H:%M:%S")

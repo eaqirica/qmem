@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <winternl.h>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 #include <string>
 #include <unordered_map>
@@ -150,6 +151,7 @@ private:
     void* m_ntdll_base;
     void* m_syscall_gadget;
     std::unordered_map<std::string, uint32_t> m_ssn_cache;
+    mutable std::mutex m_ssn_mutex;
 
     uint32_t GetSsn(const std::string& function_name);
     void* FindGadget();

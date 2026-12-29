@@ -138,15 +138,42 @@ void* MemoryManager::FindGadget() {
     if (!LocalImageNt(m_ntdll_base, nt, imageSize)) return nullptr;
 
     auto* p = static_cast<unsigned char*>(m_ntdll_base);
-    for (size_t i = 0; i + 2 < imageSize; ++i) {
-        if (p[i] == 0x0F && p[i + 1] == 0x05 && p[i + 2] == 0xC3) {
-            return &p[i];
+
+    // Scan only the first executable section (.text) — the byte pattern
+    // 0F 05 C3 can also appear as data elsewhere in the image.
+    const size_t secOff = static_cast<size_t>(
+        reinterpret_cast<uint8_t*>(nt) - p) +
+        offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+        nt->FileHeader.SizeOfOptionalHeader;
+    const size_t secBytes = static_cast<size_t>(nt->FileHeader.NumberOfSections) *
+                            sizeof(IMAGE_SECTION_HEADER);
+    if (secOff <= imageSize && secBytes <= imageSize - secOff) {
+        auto* sec = reinterpret_cast<PIMAGE_SECTION_HEADER>(p + secOff);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+            if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+            size_t start = sec[i].VirtualAddress;
+            size_t end = start + sec[i].Misc.VirtualSize;
+            if (end > imageSize) end = imageSize;
+            if (start < end) {
+                for (size_t j = start; j + 3 <= end; ++j) {
+                    if (p[j] == 0x0F && p[j + 1] == 0x05 && p[j + 2] == 0xC3)
+                        return &p[j];
+                }
+            }
+            return nullptr; // first executable section only
         }
+    }
+
+    // Fallback: whole image (section table unusable)
+    for (size_t i = 0; i + 3 <= imageSize; ++i) {
+        if (p[i] == 0x0F && p[i + 1] == 0x05 && p[i + 2] == 0xC3)
+            return &p[i];
     }
     return nullptr;
 }
 
 uint32_t MemoryManager::GetSsn(const std::string& function_name) {
+    std::lock_guard<std::mutex> lock(m_ssn_mutex);
     auto it = m_ssn_cache.find(function_name);
     if (it != m_ssn_cache.end()) return it->second;
 
@@ -174,7 +201,7 @@ uint32_t MemoryManager::GetSsn(const std::string& function_name) {
 
         for (size_t i = 1; i < 512; ++i) {
             size_t up = offset + i * kStubStride;
-            if (up + 8 < imageSize && IsCleanSyscallStub(base + up)) {
+            if (up + 8 <= imageSize && IsCleanSyscallStub(base + up)) {
                 ssn = ReadSsnFromStub(base + up) - static_cast<uint32_t>(i);
                 found = true;
                 break;
@@ -394,6 +421,10 @@ DecodedInsn DecodeInsn64Clean(const uint8_t* code, size_t maxLen) {
         (op >= 0x50 && op <= 0x5F))
         return done(i);
 
+    if (op == 0xC2 || op == 0xCA) { if (i + 2 > maxLen) return {}; return done(i + 2); } // ret imm16
+    if (op >= 0xE0 && op <= 0xE3) { if (i + 1 > maxLen) return {}; return done(i + 1); } // loop/jcxz imm8
+    if (op == 0xC8) { if (i + 3 > maxLen) return {}; return done(i + 3); }               // ENTER imm16, imm8
+
     if (op == 0xE8 || op == 0xE9) {
         if (i + 4 > maxLen) return {};
         out.rel32Branch = true;
@@ -417,7 +448,20 @@ DecodedInsn DecodeInsn64Clean(const uint8_t* code, size_t maxLen) {
     }
 
     bool twoByte = false;
-    if (op == 0x0F) {
+    size_t immAfter = 0;
+    if (op == 0xC4) {
+        // 3-byte VEX: byte1 = map/vvvv, byte2 = ModRM
+        if (i + 2 > maxLen) return {};
+        const uint8_t map = code[i] & 0x1F;
+        ++i; // now pointing at ModRM
+        immAfter = (map == 3) ? 1 : 0; // 0F 3A has imm8 after ModRM
+        twoByte = true;
+    } else if (op == 0xC5) {
+        // 2-byte VEX: byte1 = ModRM (map always 0F)
+        if (i + 1 > maxLen) return {};
+        ++i; // now pointing at ModRM
+        twoByte = true;
+    } else if (op == 0x0F) {
         if (i >= maxLen) return {};
         op = code[i++];
         twoByte = true;
@@ -427,14 +471,20 @@ DecodedInsn DecodeInsn64Clean(const uint8_t* code, size_t maxLen) {
             out.dispOffset = i;
             return done(i + 4);
         }
+        if (op == 0x38) {
+            // 0F 38 xx: ModRM, no immediate
+        } else if (op == 0x3A || op == 0xBA) {
+            immAfter = 1; // 0F 3A / 0F BA: imm8 after ModRM
+        }
     }
 
     // Immediate size after ModRM for group ops
-    size_t immAfter = 0;
     if (!twoByte) {
-        if (op >= 0x80 && op <= 0x81) immAfter = has66 ? 2 : 4;
+        if (op >= 0x80 && op <= 0x82) immAfter = has66 ? 2 : 4;
         else if (op == 0x83 || op == 0xC1 || op == 0xC0) immAfter = 1;
-        else if (op == 0xF6) immAfter = 0; // /0 has imm8 — handled via reg below approx
+        else if (op == 0x69) immAfter = has66 ? 2 : 4;
+        else if (op == 0x6B) immAfter = 1;
+        else if (op == 0xF6 || op == 0xF7) immAfter = 0; // /0 and /1 (TEST) have imm — via reg below
         else if (op == 0xC6) immAfter = 1;
         else if (op == 0xC7) immAfter = has66 ? 2 : 4;
     }
@@ -446,8 +496,8 @@ DecodedInsn DecodeInsn64Clean(const uint8_t* code, size_t maxLen) {
     uint8_t reg = (modrm >> 3) & 7;
     uint8_t rm = modrm & 7;
 
-    if (!twoByte && op == 0xF6 && reg == 0) immAfter = 1;
-    if (!twoByte && op == 0xF7 && reg == 0) immAfter = has66 ? 2 : 4;
+    if (!twoByte && op == 0xF6 && reg <= 1) immAfter = 1;
+    if (!twoByte && op == 0xF7 && reg <= 1) immAfter = has66 ? 2 : 4;
 
     if (mod != 3 && rm == 4 && !has67) {
         if (i >= maxLen) return {};
@@ -602,6 +652,11 @@ bool MemoryManager::Hook(void* target, void* replacement, size_t size,
         while (off < stolen) {
             DecodedInsn insn = DecodeInsn64Clean(prologue + off, stolen - off);
             if (insn.length == 0) return false;
+            if (insn.shortBranch) {
+                int8_t rel = static_cast<int8_t>(prologue[off + insn.dispOffset]);
+                intptr_t branchTarget = static_cast<intptr_t>(off + insn.length) + rel;
+                if (branchTarget < 0 || static_cast<size_t>(branchTarget) > stolen) return false;
+            }
             off += insn.length;
         }
         if (off != stolen) return false;
@@ -711,6 +766,7 @@ bool MemoryManager::Close(HANDLE handle) {
 }
 
 bool MemoryManager::ThreadExitStatus(HANDLE hThread, NTSTATUS* exitStatus) {
+    if (!hThread || !exitStatus) return false;
     ThreadBasicInfo tbi{};
     NTSTATUS status = Syscall(
         "NtQueryInformationThread",
@@ -790,6 +846,7 @@ bool MemoryManager::ReadRemoteStringW(void* remoteBuf, size_t byteLen, std::wstr
 }
 
 void* MemoryManager::GetRemoteModule(const wchar_t* moduleName) {
+    if (!moduleName) return nullptr;
     ProcessBasicInfo pbi{};
     NTSTATUS status = Syscall(
         "NtQueryInformationProcess",
@@ -880,7 +937,9 @@ Result<void> MemoryManager::HideModuleEx(const wchar_t* moduleName) {
     if (!moduleName || !moduleName[0])
         return Result<void>::Err(MakeError("moduleName is empty", kCtx));
 
-    const std::wstring want = ToLower(moduleName);
+    std::wstring want = ToLower(moduleName);
+    if (want.size() < 4 || want.compare(want.size() - 4, 4, L".dll") != 0)
+        want += L".dll";
     if (want == L"ntdll.dll")
         return Result<void>::Err(MakeError("refusing to hide ntdll.dll", kCtx));
 
@@ -1342,18 +1401,32 @@ uintptr_t MemoryManager::FindPattern(uintptr_t start, size_t size, const std::st
     Pattern pattern = ParsePattern(pattern_str);
     if (pattern.bytes.empty() || size < pattern.bytes.size()) return 0;
 
-    std::vector<uint8_t> buffer(size);
-    if (!Read(reinterpret_cast<void*>(start), buffer.data(), size)) return 0;
-
-    for (size_t i = 0; i <= size - pattern.bytes.size(); ++i) {
-        bool found = true;
-        for (size_t j = 0; j < pattern.bytes.size(); ++j) {
-            if (pattern.mask[j] && buffer[i + j] != pattern.bytes[j]) {
-                found = false;
-                break;
+    // Scan in 16 MiB chunks with an overlap of pattern.size()-1 bytes so a
+    // pattern straddling a chunk boundary is still found.
+    constexpr size_t kChunk = 16 * 1024 * 1024;
+    const size_t overlap = pattern.bytes.size() - 1;
+    size_t searchedUpTo = 0; // first absolute offset not yet fully searched
+    for (size_t baseOff = 0; baseOff < size; baseOff += kChunk) {
+        size_t chunkStart = baseOff > overlap ? baseOff - overlap : 0;
+        size_t chunkEnd = (std::min)(size, baseOff + kChunk);
+        std::vector<uint8_t> buffer(chunkEnd - chunkStart);
+        if (!Read(reinterpret_cast<void*>(start + chunkStart), buffer.data(), buffer.size()))
+            return 0;
+        for (size_t i = 0; i + pattern.bytes.size() <= buffer.size(); ++i) {
+            size_t absOff = chunkStart + i;
+            if (absOff < searchedUpTo) continue; // already searched last chunk
+            bool found = true;
+            for (size_t j = 0; j < pattern.bytes.size(); ++j) {
+                if (pattern.mask[j] && buffer[i + j] != pattern.bytes[j]) {
+                    found = false;
+                    break;
+                }
             }
+            if (found) return start + absOff;
         }
-        if (found) return start + i;
+        searchedUpTo = chunkEnd >= pattern.bytes.size()
+                           ? chunkEnd - pattern.bytes.size() + 1
+                           : 0;
     }
     return 0;
 }
